@@ -86,6 +86,7 @@ Output format is inferred from the `--output` extension (`.jb2`, `.jbig2`, or `.
 | `--binarize <MODE>` | `auto` | Binarization mode: `auto` (bit-exact passthrough for 2-color inputs, Wolf-Jolion otherwise), `wolf-jolion`, or `threshold`. |
 | `--wolf-jolion <SPEC>` | `default` (`15,0.5`) | Wolf-Jolion parameters as `default` or `window_size,k`. |
 | `--threshold <0..=255>` | `128` | Global luminance threshold used with `--binarize threshold`. |
+| `--cc [<AREA>]` | Disabled | Remove 4-connected foreground components smaller than `AREA` pixels after binarization (`default` = `10`, or a non-negative integer). |
 | `--symdict-template <0..=3>` | `0` | Symbol Dictionary arithmetic template (`SDTEMPLATE`). |
 | `--generic-template <0..=3>` | `0` | Generic Region arithmetic template (`GBTEMPLATE`). |
 | `--refinement-template <0..=1>` | `1` | Inline Text Region refinement template (`SBRTEMPLATE`). |

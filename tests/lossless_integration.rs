@@ -982,3 +982,99 @@ fn cli_encodes_alisa_png_and_grayscale_wolf_jolion_to_jb2_and_pdf() -> Result<()
     let _ = std::fs::remove_file(&gray_pdf);
     Ok(())
 }
+
+#[cfg(feature = "cli")]
+#[test]
+fn cli_cc_flag_removes_stray_pixels_after_binarization() -> Result<(), Box<dyn Error>> {
+    if cfg!(miri) {
+        return Ok(());
+    }
+    let bin_path = std::env::var(concat!("CARGO_BIN_EXE_", env!("CARGO_PKG_NAME")))?;
+    let bin = bin_path.as_str();
+    let pid = std::process::id();
+
+    // Build a 64x32 grayscale PGM with a large 10x10 solid square (100 px),
+    // a 3-pixel stray speckle, and two 1-pixel stray dots touching diagonally.
+    let (w, h) = (64u32, 32u32);
+    let mut pgm = format!("P5\n{w} {h}\n255\n").into_bytes();
+    for y in 0..h {
+        for x in 0..w {
+            let is_square = (6..16).contains(&x) && (6..16).contains(&y);
+            let is_speck = (x == 40 || x == 41 || x == 42) && y == 10;
+            let is_diag = (x == 50 && y == 20) || (x == 51 && y == 21);
+            let px = if is_square || is_speck || is_diag { 20u8 } else { 235u8 };
+            pgm.push(px);
+        }
+    }
+
+    let in_pgm = tmp_path(&format!("jbig2_cli_cc_{pid}.pgm"));
+    let out_raw = tmp_path(&format!("jbig2_cli_cc_raw_{pid}.jb2"));
+    let out_cc = tmp_path(&format!("jbig2_cli_cc_filtered_{pid}.jb2"));
+    std::fs::write(&in_pgm, &pgm)?;
+
+    let res_raw = Command::new(bin)
+        .arg(&in_pgm)
+        .arg("-o")
+        .arg(&out_raw)
+        .arg("--binarize")
+        .arg("threshold")
+        .arg("--threshold")
+        .arg("128")
+        .output()?;
+    assert!(
+        res_raw.status.success(),
+        "CLI without --cc failed: {}",
+        String::from_utf8_lossy(&res_raw.stderr)
+    );
+
+    let res_cc = Command::new(bin)
+        .env("NO_COLOR", "1")
+        .arg(&in_pgm)
+        .arg("-o")
+        .arg(&out_cc)
+        .arg("--binarize")
+        .arg("threshold")
+        .arg("--threshold")
+        .arg("128")
+        .arg("--cc")
+        .arg("default")
+        .arg("-vv")
+        .output()?;
+    assert!(
+        res_cc.status.success(),
+        "CLI with --cc failed: {}",
+        String::from_utf8_lossy(&res_cc.stderr)
+    );
+    let stderr_cc = String::from_utf8_lossy(&res_cc.stderr);
+    assert!(
+        stderr_cc.contains("removed_pixels=5"),
+        "expected debug log reporting removed_pixels=5, got: {stderr_cc}"
+    );
+
+    let raw_bytes = std::fs::read(&out_raw)?;
+    let cc_bytes = std::fs::read(&out_cc)?;
+    let _ = std::fs::remove_file(&in_pgm);
+    let _ = std::fs::remove_file(&out_raw);
+    let _ = std::fs::remove_file(&out_cc);
+
+    if let (Some(raw_bw), Some(cc_bw)) =
+        (decode_jb2_jbig2dec(&raw_bytes)?, decode_jb2_jbig2dec(&cc_bytes)?)
+    {
+        assert_eq!(raw_bw.count_ones(), 105);
+        assert_eq!(cc_bw.count_ones(), 100);
+        // Large 10x10 square survives intact.
+        for y in 6..16 {
+            for x in 6..16 {
+                assert_eq!(cc_bw.pixel(x, y), 1);
+            }
+        }
+        // Stray pixels are cleared.
+        assert_eq!(cc_bw.pixel(40, 10), 0);
+        assert_eq!(cc_bw.pixel(41, 10), 0);
+        assert_eq!(cc_bw.pixel(42, 10), 0);
+        assert_eq!(cc_bw.pixel(50, 20), 0);
+        assert_eq!(cc_bw.pixel(51, 21), 0);
+    }
+
+    Ok(())
+}

@@ -17,10 +17,11 @@ use std::{
 
 use clap::{ArgAction, Parser, ValueEnum};
 use sambig2_lossless::{
-    BitImage, EncoderConfig, EncodingMode, GenericTemplate, PdfMetadata, PdfTimestamp,
-    ReferenceCorner, RefinementTemplate, ResidualStrategy, StripSize, WolfJolionConfig,
-    encode_pdf_document_with_metadata, encode_standalone, encode_standalone_multipage,
-    fixed_threshold_binarize, try_convert_already_binary_luma, wolf_jolion_binarize, write_atomic,
+    BitImage, ConnectedComponentsConfig, EncoderConfig, EncodingMode, GenericTemplate, PdfMetadata,
+    PdfTimestamp, ReferenceCorner, RefinementTemplate, ResidualStrategy, StripSize,
+    WolfJolionConfig, encode_pdf_document_with_metadata, encode_standalone,
+    encode_standalone_multipage, fixed_threshold_binarize, remove_small_components,
+    try_convert_already_binary_luma, wolf_jolion_binarize, write_atomic,
 };
 use tracing::{debug, error, info};
 use tracing_subscriber::EnvFilter;
@@ -137,6 +138,11 @@ struct Cli {
     /// Fixed global luminance threshold (`0..=255`) used with `--binarize threshold`.
     #[arg(long, default_value_t = 128)]
     threshold: u8,
+
+    /// Remove 4-connected foreground components smaller than `AREA` pixels after binarization
+    /// (`default` = `10`, or a non-negative integer; omit to preserve all pixels bit-exactly).
+    #[arg(long, num_args = 0..=1, default_missing_value = "default", value_name = "AREA")]
+    cc: Option<ConnectedComponentsConfig>,
 
     /// Symbol Dictionary generic template (`0..=3`).
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=3))]
@@ -369,7 +375,20 @@ fn run(cli: &Cli) -> Result<(), CliError> {
     let mut pages = Vec::with_capacity(cli.inputs.len());
     let mut raw_bytes = 0usize;
     for path in &cli.inputs {
-        let img = load_and_binarize(path, cli.binarize, &cli.wolf_jolion, cli.threshold)?;
+        let mut img = load_and_binarize(path, cli.binarize, &cli.wolf_jolion, cli.threshold)?;
+        if let Some(cc_config) = &cli.cc {
+            let t_cc = Instant::now();
+            let removed_pixels = remove_small_components(&mut img, cc_config);
+            let cc_ms = t_cc.elapsed().as_secs_f64() * 1000.0;
+            debug!(
+                path = %path.display(),
+                area_threshold = cc_config.area_threshold,
+                removed_pixels,
+                fg_pixels = img.count_ones(),
+                cc_ms = format_args!("{cc_ms:.2}"),
+                "removed small connected components"
+            );
+        }
         raw_bytes += img.as_bytes().len();
         pages.push(img);
     }
@@ -419,5 +438,54 @@ fn main() -> ExitCode {
             eprintln!("error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+    use sambig2_lossless::ConnectedComponentsConfig;
+
+    use super::Cli;
+
+    #[test]
+    fn cli_parses_cc_flag_variants() -> Result<(), clap::Error> {
+        let none = Cli::try_parse_from(["sambig2-lossless", "in.png", "-o", "out.jb2"])?;
+        assert_eq!(none.cc, None);
+
+        let bare = Cli::try_parse_from(["sambig2-lossless", "in.png", "-o", "out.jb2", "--cc"])?;
+        assert_eq!(bare.cc, Some(ConnectedComponentsConfig::default()));
+
+        let bare_before_flag =
+            Cli::try_parse_from(["sambig2-lossless", "--cc", "-o", "out.jb2", "in.png"])?;
+        assert_eq!(bare_before_flag.cc, Some(ConnectedComponentsConfig::default()));
+
+        let explicit_default = Cli::try_parse_from([
+            "sambig2-lossless",
+            "in.png",
+            "-o",
+            "out.jb2",
+            "--cc",
+            "default",
+        ])?;
+        assert_eq!(explicit_default.cc, Some(ConnectedComponentsConfig::new(10)));
+
+        let explicit_num =
+            Cli::try_parse_from(["sambig2-lossless", "in.png", "-o", "out.jb2", "--cc", "24"])?;
+        assert_eq!(explicit_num.cc, Some(ConnectedComponentsConfig::new(24)));
+
+        let equals_num =
+            Cli::try_parse_from(["sambig2-lossless", "in.png", "-o", "out.jb2", "--cc=7"])?;
+        assert_eq!(equals_num.cc, Some(ConnectedComponentsConfig::new(7)));
+
+        assert!(
+            Cli::try_parse_from(["sambig2-lossless", "in.png", "-o", "out.jb2", "--cc", "abc"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["sambig2-lossless", "in.png", "-o", "out.jb2", "--cc=-5"])
+                .is_err()
+        );
+        Ok(())
     }
 }

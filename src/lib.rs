@@ -37,7 +37,10 @@ pub mod wolf_jolion;
 mod test_util;
 
 pub use bitmap::{BitImage, BitmapError, BlitOp, Rect};
-pub use cc::{ComponentFilter, ConnectedComponent};
+pub use cc::{
+    ComponentFilter, ConnectedComponent, ConnectedComponentsConfig, ConnectedComponentsError,
+    remove_small_components,
+};
 pub use cluster::{ClusterConfig, ClusteredDocument};
 pub use generic::{GenericRegionParams, GenericTemplate};
 pub use pdf::{
@@ -1256,6 +1259,8 @@ mod tests {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<BitImage>();
         assert_send_sync::<BitmapError>();
+        assert_send_sync::<super::ConnectedComponentsConfig>();
+        assert_send_sync::<super::ConnectedComponentsError>();
         assert_send_sync::<EncoderConfig>();
         assert_send_sync::<super::PdfJbig2Streams>();
     }
