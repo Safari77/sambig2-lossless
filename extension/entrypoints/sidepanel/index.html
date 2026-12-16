@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>sambig2 — JBIG2 PDF/A-2b</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <div class="app">
+      <header class="header">
+        <div class="brand">
+          <img src="/icons/icon-32.png" alt="" width="24" height="24" />
+          <div>
+            <h1>sambig2</h1>
+            <p class="subtitle">Lossless JBIG2 PDF/A-2b</p>
+          </div>
+          <span id="queue-count-pill" class="pill">0 pages</span>
+        </div>
+        <div class="header-actions">
+          <button id="pick-page-btn" type="button" class="btn btn-secondary" title="Pick images on current web page">
+            Pick on Page
+          </button>
+          <button id="open-tab-btn" type="button" class="btn btn-ghost" title="Open queue manager in a full tab">
+            Open in Tab
+          </button>
+        </div>
+      </header>
+
+      <section id="dropzone" class="dropzone" tabindex="0" aria-label="Add local image files">
+        <input id="file-input" type="file" accept="image/*" multiple hidden />
+        <div class="dropzone-body">
+          <strong>Drop local images here</strong> or
+          <button id="browse-btn" type="button" class="link-btn">choose files</button>
+          <p class="hint">PNG, JPEG, WebP, AVIF, GIF, BMP — EXIF-rotated &amp; alpha-flattened locally</p>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-header">
+          <h2>Queued Pages</h2>
+          <button id="clear-btn" type="button" class="btn btn-danger-ghost" disabled>
+            Clear All
+          </button>
+        </div>
+        <div id="empty-state" class="empty-state">
+          No pages queued yet. Right-click an image on any page or add local image files above.
+        </div>
+        <ul id="queue-list" class="queue-list"></ul>
+      </section>
+
+      <details id="preview-panel" class="panel preview-panel" open>
+        <summary class="panel-header settings-summary">
+          <h2>Binarization Preview</h2>
+          <span id="preview-busy" class="preview-busy" hidden>Updating...</span>
+        </summary>
+        <div class="preview-body">
+          <div id="preview-empty" class="empty-state">
+            Queue or drop an image to preview binarization output.
+          </div>
+          <div id="preview-content" hidden>
+            <div class="preview-toolbar">
+              <select id="preview-page-select" class="preview-page-select" aria-label="Preview page"></select>
+              <div class="seg-group" role="group" aria-label="Preview view mode">
+                <button id="preview-view-bin" type="button" class="seg-btn active" aria-pressed="true">Binarized</button>
+                <button id="preview-view-split" type="button" class="seg-btn" aria-pressed="false">Split</button>
+                <button id="preview-view-orig" type="button" class="seg-btn" aria-pressed="false">Original</button>
+              </div>
+              <button
+                id="preview-zoom-btn"
+                type="button"
+                class="btn btn-secondary preview-zoom-btn"
+                aria-pressed="false"
+                title="Toggle Fit vs 1:1 pixel zoom"
+              >
+                Fit
+              </button>
+            </div>
+            <div id="preview-viewport" class="preview-viewport">
+              <canvas id="preview-canvas" class="preview-canvas"></canvas>
+            </div>
+            <label id="preview-split-row" class="preview-split-row" hidden>
+              <span>Original</span>
+              <input id="preview-split-range" type="range" min="0" max="100" step="1" value="50" />
+              <span>Binarized</span>
+            </label>
+            <div id="preview-stats" class="preview-stats"></div>
+            <div id="preview-error" class="error-box" hidden></div>
+          </div>
+        </div>
+      </details>
+
+      <details class="panel settings-panel" open>
+        <summary class="panel-header settings-summary">
+          <h2>Encoder Options</h2>
+        </summary>
+        <div class="settings-grid">
+          <label class="field">
+            <span>Binarization</span>
+            <select id="opt-binarize">
+              <option value="auto">Auto (Exact 2-color or Wolf-Jolion)</option>
+              <option value="wolfJolion">Wolf-Jolion Adaptive</option>
+              <option value="threshold">Fixed Global Threshold</option>
+            </select>
+          </label>
+
+          <div id="wolf-fields" class="wolf-fields">
+            <div class="wolf-header">
+              <span>Wolf-Jolion Adaptive Parameters</span>
+              <button id="opt-wolf-reset" type="button" class="link-btn wolf-reset-btn">
+                Reset
+              </button>
+            </div>
+            <div class="field-row">
+              <div class="field">
+                <label for="opt-wolf-window">Window Size</label>
+                <div class="slider-control">
+                  <input id="opt-wolf-window-range" type="range" min="3" max="101" step="2" value="15" aria-label="Wolf-Jolion window size slider" />
+                  <input id="opt-wolf-window" type="number" min="3" max="255" step="2" value="15" />
+                </div>
+              </div>
+              <div class="field">
+                <label for="opt-wolf-k">Wolf k</label>
+                <div class="slider-control">
+                  <input id="opt-wolf-k-range" type="range" min="-0.5" max="1.0" step="0.05" value="0.5" aria-label="Wolf-Jolion k slider" />
+                  <input id="opt-wolf-k" type="number" min="-2" max="2" step="0.05" value="0.5" />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="threshold-field" class="field" hidden>
+            <label for="opt-threshold">Threshold (0–255)</label>
+            <div class="slider-control">
+              <input id="opt-threshold-range" type="range" min="0" max="255" step="1" value="128" aria-label="Fixed threshold slider" />
+              <input id="opt-threshold" type="number" min="0" max="255" step="1" value="128" />
+            </div>
+          </div>
+
+          <div class="field-row">
+            <label class="field">
+              <span>JBIG2 Mode</span>
+              <select id="opt-mode">
+                <option value="genericOnly" selected>Generic Region Only (Lossless)</option>
+                <option value="auto">Auto (Smallest Lossless)</option>
+                <option value="symbolText">Symbol Dictionary + Text</option>
+              </select>
+            </label>
+
+            <label class="field">
+              <span>Residual</span>
+              <select id="opt-residual">
+                <option value="auto">Auto (Smallest)</option>
+                <option value="genericRegion">Generic Region (Type 38)</option>
+                <option value="refinementRegion">Refinement (Type 42)</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="field-row">
+            <label class="field">
+              <span>Target DPI</span>
+              <input id="opt-dpi" type="number" min="36" max="2400" step="1" placeholder="Auto (72 pt/in)" />
+            </label>
+
+            <label class="field checkbox-inline">
+              <input id="opt-despeckle-enabled" type="checkbox" />
+              <span>Despeckle CC &lt;</span>
+              <input id="opt-despeckle-area" type="number" min="2" max="1000" step="1" value="10" />
+              <span>px</span>
+            </label>
+          </div>
+
+          <div class="toggles-row">
+            <label class="checkbox-label">
+              <input id="opt-inline-refinement" type="checkbox" checked />
+              <span>Inline refinement (R<sub>I</sub>=1)</span>
+            </label>
+            <label class="checkbox-label">
+              <input id="opt-tpgdon" type="checkbox" checked />
+              <span>TPGDON prediction</span>
+            </label>
+            <label class="checkbox-label">
+              <input id="opt-clear-after" type="checkbox" />
+              <span>Clear queue after export</span>
+            </label>
+          </div>
+
+          <details class="sub-details">
+            <summary>PDF/A-2b Metadata (Optional)</summary>
+            <div class="field-row sub-fields">
+              <label class="field">
+                <span>Document Title</span>
+                <input id="opt-title" type="text" placeholder="Optional PDF title" />
+              </label>
+              <label class="field">
+                <span>Author</span>
+                <input id="opt-author" type="text" placeholder="Optional author" />
+              </label>
+            </div>
+          </details>
+        </div>
+      </details>
+
+      <footer class="footer">
+        <div id="status-box" class="status-box" hidden>
+          <div class="status-row">
+            <span id="status-text">Ready</span>
+            <span id="status-pct">0%</span>
+          </div>
+          <div class="progress-track">
+            <div id="progress-bar" class="progress-fill"></div>
+          </div>
+        </div>
+
+        <div id="result-box" class="result-box" hidden></div>
+        <div id="error-box" class="error-box" hidden></div>
+
+        <button id="build-btn" type="button" class="btn btn-primary btn-full" disabled>
+          Build PDF/A-2b (0 pages)
+        </button>
+      </footer>
+    </div>
+
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

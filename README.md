@@ -36,6 +36,16 @@ cargo build --release
 
 The compiled binary is written to `target/release/sambig2-lossless`.
 
+### Building the WebAssembly Package
+
+Build the `wasm32-unknown-unknown` package for the browser extension:
+
+```bash
+wasm-pack build crates/sambig2-pdf-wasm --target web --profile wasm-release --no-opt --no-gitignore --out-dir ../../extension/src/wasm
+```
+
+> **Note on `RUSTFLAGS`:** WebAssembly SIMD (`-C target-feature=+simd128`) is configured for `wasm32-unknown-unknown` in [`.cargo/config.toml`](.cargo/config.toml) so host builds (such as proc-macros, build scripts, or `wasm-bindgen-cli`) do not receive the Wasm-only `+simd128` feature. Because Cargo lets a global `RUSTFLAGS` environment variable **override** `[target.wasm32-unknown-unknown].rustflags`, avoid setting `RUSTFLAGS` globally when building for Wasm; if you need extra Wasm-only flags, set `CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUSTFLAGS` instead (including `-C target-feature=+simd128`).
+
 ### Cargo Features
 
 | Feature | Default | Description |

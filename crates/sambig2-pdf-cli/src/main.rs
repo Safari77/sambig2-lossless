@@ -16,7 +16,7 @@ use std::{
 };
 
 use clap::{ArgAction, Parser, ValueEnum};
-use sambig2_lossless::{
+use sambig2_pdf_core::{
     BitImage, ConnectedComponentsConfig, EncoderConfig, EncodingMode, GenericTemplate, PdfMetadata,
     PdfTimestamp, ReferenceCorner, RefinementTemplate, ResidualStrategy, StripSize,
     WolfJolionConfig, encode_pdf_document_with_metadata, encode_standalone,
@@ -74,7 +74,7 @@ enum CliError {
     Message(String),
     Io { path: PathBuf, source: std::io::Error },
     Image { path: PathBuf, source: image::ImageError },
-    WolfJolion { path: PathBuf, source: sambig2_lossless::WolfJolionError },
+    WolfJolion { path: PathBuf, source: sambig2_pdf_core::WolfJolionError },
 }
 
 impl fmt::Display for CliError {
@@ -105,7 +105,7 @@ impl Error for CliError {
 
 /// Pure-Rust lossless JBIG2 (ITU-T T.88) encoder.
 #[derive(Debug, Parser)]
-#[command(name = env!("CARGO_PKG_NAME"), version, about)]
+#[command(name = "sambig2-lossless", version, about)]
 struct Cli {
     /// One or more input image paths (PNG, JPEG, TIFF, BMP, GIF, PNM, WebP).
     #[arg(required = true)]
@@ -349,7 +349,7 @@ fn build_encoder_config(cli: &Cli) -> EncoderConfig {
 }
 
 fn build_pdf_metadata(cli: &Cli) -> PdfMetadata {
-    let default_app = format!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+    let default_app = format!("sambig2-lossless {}", env!("CARGO_PKG_VERSION"));
     let creation_date = cli.creation_date.unwrap_or_else(PdfTimestamp::now_utc);
     let mod_date = cli.mod_date.unwrap_or(creation_date);
 
@@ -444,7 +444,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
-    use sambig2_lossless::ConnectedComponentsConfig;
+    use sambig2_pdf_core::ConnectedComponentsConfig;
 
     use super::Cli;
 

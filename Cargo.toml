@@ -1,59 +1,26 @@
-[package]
-name = "sambig2-lossless"
-version = "0.1.0"
-publish = false
-edition = "2024"
-license = "GPL-3.0-only"
-description = "Clean-room pure-Rust lossless JBIG2 (ITU-T T.88) encoder"
-keywords = ["jbig2", "image", "encode", "codec", "lossless"]
-categories = ["compression", "encoding", "multimedia::images"]
-repository = "https://github.com/Safari77/sambig2-lossless"
-include = [
-    "src/**/*",
-    "benches/**/*",
-    "Cargo.toml",
-    "README.md",
+[workspace]
+resolver = "3"
+members = [
+    "crates/sambig2-pdf-core",
+    "crates/sambig2-pdf-cli",
+    "crates/sambig2-pdf-wasm",
+]
+default-members = [
+    "crates/sambig2-pdf-core",
+    "crates/sambig2-pdf-cli",
 ]
 
-[features]
-default = ["cli"]
-tracing = ["dep:tracing"]
-cli = ["tracing", "dep:clap", "dep:image", "dep:tracing-subscriber"]
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+repository = "https://github.com/Safari77/sambig2-lossless"
 
-[[bin]]
-name = "sambig2-lossless"
-path = "src/main.rs"
-required-features = ["cli"]
-
-[[bench]]
-name = "encoding_bench"
-harness = false
-
-[dependencies]
-clap = { version = "4.5", features = ["derive"], optional = true }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff", "bmp", "gif", "pnm", "webp"], optional = true }
-pdf-writer = "0.15"
-xmp-writer = "0.3"
-tracing = { version = "0.1", optional = true }
-tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
-
-[dev-dependencies]
-criterion = { version = "0.8", features = ["html_reports"] }
-
-[profile.release]
-opt-level = 3
-debug = true
-strip = false
-lto = "fat"
-codegen-units = 1
-panic = "abort"
-
-[lints.rust]
-unsafe_code = "forbid"
+[workspace.lints.rust]
 unused_must_use = "deny"
 missing_docs = "warn"
 
-[lints.clippy]
+[workspace.lints.clippy]
 correctness = { level = "deny", priority = -1 }
 suspicious = { level = "warn", priority = -1 }
 style = { level = "warn", priority = -1 }
@@ -76,3 +43,16 @@ semicolon_if_nothing_returned = "warn"
 unused_self = "warn"
 wildcard_imports = "warn"
 uninlined_format_args = "warn"
+
+[profile.release]
+opt-level = 3
+debug = true
+strip = false
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[profile.wasm-release]
+inherits = "release"
+debug = false
+strip = "debuginfo"

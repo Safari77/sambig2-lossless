@@ -5,3 +5,7 @@
 /perf.data.old
 *~
 .*.sw?
+/extension/node_modules/
+/extension/.output/
+/extension/.wxt/
+/extension/src/wasm/

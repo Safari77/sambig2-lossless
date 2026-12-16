@@ -4,7 +4,7 @@
 use std::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use sambig2_lossless::{
+use sambig2_pdf_core::{
     BitImage, EncoderConfig, EncodingMode, ResidualStrategy, WolfJolionConfig,
     cc::{ComponentFilter, extract_components},
     cluster::{ClusterConfig, cluster_components},

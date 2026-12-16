@@ -14,15 +14,15 @@
 //! - Shared `/JBIG2Globals` stream object across all pages when
 //!   [`PdfJbig2Streams::globals_stream`] is non-empty.
 
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::{error::Error, fmt, str::FromStr};
+#[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
 use std::{
-    error::Error,
-    fmt,
     fs::{self, OpenOptions},
     io::{self, Write as _},
     path::Path,
-    str::FromStr,
     sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use pdf_writer::{Content, Date, Filter, Name, Pdf, Rect, Ref, TextStr};
@@ -40,6 +40,7 @@ const CAL_GRAY_WHITE_POINT: [f32; 3] = [0.9505, 1.0, 1.0890];
 const CAL_GRAY_GAMMA: f32 = 2.2;
 
 /// Monotonic counter ensuring unique temporary filenames across threads in [`write_atomic`].
+#[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
 static ATOMIC_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Error returned when parsing or constructing a [`PdfTimestamp`] fails.
@@ -129,6 +130,7 @@ impl PdfTimestamp {
     }
 
     /// Returns the current wall-clock time in UTC (`Z`).
+    #[cfg(not(target_arch = "wasm32"))]
     #[must_use]
     pub fn now_utc() -> Self {
         let secs = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -617,6 +619,7 @@ pub fn build_pdf_from_streams_with_metadata(
 /// # Errors
 ///
 /// Returns an [`io::Error`] if creating, writing, syncing, or renaming the temporary file fails.
+#[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
 pub fn write_atomic(target: &Path, data: &[u8]) -> io::Result<()> {
     let dir = match target.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
@@ -798,6 +801,7 @@ mod tests {
     use std::fmt::Write as _;
 
     #[cfg(not(miri))]
+    #[cfg(all(feature = "fs", not(miri), not(target_arch = "wasm32")))]
     use super::write_atomic;
     use super::{
         PdfMetadata, PdfTimestamp, build_pdf_from_streams_with_metadata, encode_pdf_document,
@@ -985,7 +989,7 @@ mod tests {
 
             let path =
                 std::env::temp_dir().join(format!("jbig2_pdfa2b_unit_{}.pdf", std::process::id()));
-            if write_atomic(&path, &pdf1).is_ok() {
+            if std::fs::write(&path, &pdf1).is_ok() {
                 if crate::test_util::has_tool("qpdf") {
                     let out = Command::new("qpdf").arg("--check").arg(&path).output();
                     if let Ok(out) = out {
@@ -1055,7 +1059,7 @@ mod tests {
             if crate::test_util::has_tool("mutool") {
                 let path =
                     std::env::temp_dir().join(format!("jbig2_pdf_unit_{}.pdf", std::process::id()));
-                if write_atomic(&path, &pdf).is_ok() {
+                if std::fs::write(&path, &pdf).is_ok() {
                     let out1 = Command::new("mutool")
                         .args(["draw", "-q", "-F", "pbm", "-r", "72", "-o", "-"])
                         .arg(&path)
@@ -1079,7 +1083,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(not(miri))]
+    #[cfg(all(feature = "fs", not(miri), not(target_arch = "wasm32")))]
     #[test]
     fn write_atomic_creates_and_replaces_file_with_umask_permissions() -> std::io::Result<()> {
         let path =

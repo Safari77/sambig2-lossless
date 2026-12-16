@@ -1,0 +1,22 @@
+[package]
+name = "sambig2-pdf-cli"
+version.workspace = true
+publish = false
+edition.workspace = true
+license.workspace = true
+description = "CLI for the pure-Rust lossless JBIG2 (ITU-T T.88) encoder and PDF/A-2b writer"
+repository.workspace = true
+
+[[bin]]
+name = "sambig2-lossless"
+path = "src/main.rs"
+
+[dependencies]
+sambig2-pdf-core = { path = "../sambig2-pdf-core", features = ["fs", "tracing"] }
+clap = { version = "4.5", features = ["derive"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tiff", "bmp", "gif", "pnm", "webp"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[lints]
+workspace = true

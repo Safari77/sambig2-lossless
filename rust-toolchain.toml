@@ -1,3 +1,4 @@
 [toolchain]
 channel = "nightly"
 components = ["rustfmt", "miri"]
+targets = ["wasm32-unknown-unknown"]

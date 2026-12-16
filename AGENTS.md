@@ -6,8 +6,12 @@ Instructions and engineering invariants for coding agents working on `sambig2-lo
 
 `sambig2-lossless` is a clean-room, pure-Rust lossless **JBIG2** (ITU-T T.88 / ISO/IEC 14492) encoder and **PDF/A-2b** (ISO 19005-2) writer.
 
-- **Package / Library / CLI binary**: `sambig2-lossless` (Rust crate name: `sambig2_lossless`, binary: `sambig2-lossless`)
-- **Rust edition & toolchain**: Edition `2024`, pinned to `nightly` with `rustfmt` and `miri` in `rust-toolchain.toml`
+- **Workspace Crates & Binary**:
+  - `crates/sambig2-pdf-core` (`sambig2_pdf_core`): pure-Rust JBIG2 + PDF/A-2b engine (`fs` and `tracing` features optional; wasm32-safe by default)
+  - `crates/sambig2-pdf-cli` (`sambig2-lossless` CLI binary)
+  - `crates/sambig2-pdf-wasm` (`sambig2_pdf_wasm` thin `wasm-bindgen` cdylib; zero image decoder crates)
+  - `extension/`: WXT + TypeScript MV3 browser extension for Chrome & Firefox
+- **Rust edition & toolchain**: Edition `2024`, pinned to `nightly` with `rustfmt`, `miri`, and `wasm32-unknown-unknown` in `rust-toolchain.toml`
 - **License**: `GPL-3.0-only` (dependency policy enforced by `deny.toml`)
 
 ## Non-Negotiable Invariants
@@ -24,8 +28,8 @@ Instructions and engineering invariants for coding agents working on `sambig2-lo
 3. **Connected-Component Isolation (`src/cc.rs`)**:
    - Candidate symbol bitmaps must be materialized strictly from their own horizontal runs so neighboring/overlapping components never bleed in. This preserves $P_{\text{text}} \subseteq I$ for exact-match placements, allowing compact `OR` residual segments instead of `XOR`.
 
-4. **Zero `unsafe` & Panic-Free Production Code**:
-   - `#![forbid(unsafe_code)]` is enforced in both `Cargo.toml` and crate roots.
+4. **Zero Manual `unsafe` & Panic-Free Production Code**:
+   - `#![forbid(unsafe_code)]` is enforced in `sambig2-pdf-core` and `sambig2-pdf-cli`; `#![deny(unsafe_code)]` is enforced in `sambig2-pdf-wasm` (allowing only `#[wasm_bindgen]` FFI glue).
    - Never introduce `unwrap()`, `expect()`, `panic!()`, `todo!()`, `unimplemented!()`, or unchecked slice indexing (`arr[i]`) in non-test code. Use `.get(...)`, `.chunks_exact(...)`, iterators, or `Result`.
    - If a compile-time constant table or proven-in-bounds hot loop genuinely requires indexing, annotate it explicitly with `#[expect(clippy::indexing_slicing, reason = "...")]`.
 
@@ -40,38 +44,29 @@ Instructions and engineering invariants for coding agents working on `sambig2-lo
 
 | Path | Role |
 | --- | --- |
-| `src/lib.rs` | Public API (`EncoderConfig`, `EncodingMode`, `PdfJbig2Streams`, `encode_standalone`, `encode_standalone_multipage`, `encode_pdf_split`), re-exports, `trace_debug!` macro. |
-| `src/main.rs` | `sambig2-lossless` CLI (`clap`, `image`, `tracing-subscriber`), gated behind the `cli` feature. |
-| `src/mq.rs` | Annex E MQ arithmetic coder (47-state `Qe` table, `0xFF` stuffing, carry propagation, `0xFF 0xAC` flush, bounded output limit) + `#[cfg(test)]` decoder. |
-| `src/arith_int.rs` | Annex A `ArithIntEncoder`/`ArithIntDecoder` (`IA*`) and `IaIdEncoder`/`IaIdDecoder` (`IAID`). |
-| `src/bitmap.rs` | `BitImage`, `Rect`, `BlitOp`, `BitmapError`, bit-level ops, cropping, shifted XOR distance, PBM (`P4`) read/write. |
-| `src/segment.rs` | Clause 7.2 segment headers, `SegmentType`, `CombinationOperator`, `PageInfo`, `RegionSegmentInfo`, Annex D file header. |
-| `src/generic.rs` | Generic Region encoder (Type 38, `GenericTemplate::Template0..=3`, `TPGDON`, bounded encoding) + test decoder. |
-| `src/refinement.rs` | Generic Refinement Region encoder (Type 42, `RefinementTemplate::Template0..=1`, `TPGRON`, bounded encoding) + test decoder. |
-| `src/symdict.rs` | Symbol Dictionary encoder (Type 0, `SDHUFF = 0`, `SDREFAGG = 0`, height-class sorting, `IAEX`) + test decoder. |
-| `src/text.rs` | Immediate Text Region encoder (Type 6, `SBSTRIPS`, `REFCORNER`, optimal `SBDSOFFSET`, inline refinement `R_I = 1`, `simulate_text_region`) + test decoder. |
-| `src/cc.rs` | Fast 8-connected foreground component extraction (`extract_components`, `extract_components_for_auto`, `ComponentFilter`). |
-| `src/cluster.rs` | Exact `FxHashMap` deduplication + near-match alignment/XOR clustering + weighted medoid selection (`ClusterConfig`, `cluster_components`). |
-| `src/residual.rs` | Residual closure (`ResidualStrategy`, `encode_residual`, `encode_residual_bounded`) choosing empty, Type 38 `OR`/`XOR`, or Type 42 `REPLACE`. |
-| `src/pdf.rs` | PDF/A-2b writer (`PdfMetadata`, `PdfTimestamp`, `encode_pdf_document*`, `build_pdf_from_streams*`, `write_atomic`). |
-| `src/wolf_jolion.rs` | Integral-image Wolf-Jolion adaptive binarization, fixed thresholding, and exact-binary detection (`WolfJolionConfig`). |
-| `src/test_util.rs` | `#[cfg(test)]` helpers invoking external decoders (`jbig2dec`, `pdftoppm`, `mutool`) with `#[cfg(miri)]` guards. |
-| `tests/lossless_integration.rs` | End-to-end lossless standalone `.jb2` and embedded PDF round-trip tests (internal verifier + `jbig2dec`, `mutool`, `pdfimages`). |
-| `benches/encoding_bench.rs` | Criterion benchmarks for MQ, Generic/Refinement regions, CC, clustering, Wolf-Jolion, and end-to-end pipelines. |
-| `Cargo.toml` | Features (`default = ["cli"]`, `tracing`, `cli`), release profile (`lto = "fat"`, `panic = "abort"`), and strict lint config. |
+| `Cargo.toml` | Workspace root (`sambig2-pdf-core`, `sambig2-pdf-cli`, `sambig2-pdf-wasm`), profiles, and workspace lints. |
+| `crates/sambig2-pdf-core/src/lib.rs` | Public API (`EncoderConfig`, `EncodingMode`, `PdfJbig2Streams`, `encode_standalone`, `encode_standalone_multipage`, `encode_pdf_split`), re-exports, `trace_debug!` macro. |
+| `crates/sambig2-pdf-core/src/*.rs` | JBIG2 Annex E MQ coder, Annex A integer coders, bitmaps, CC, clustering, generic/refinement/symdict/text/residual encoders, Wolf-Jolion, and PDF/A-2b writer. |
+| `crates/sambig2-pdf-core/tests/lossless_integration.rs` | End-to-end lossless standalone `.jb2` and embedded PDF round-trip tests (internal verifier + `jbig2dec`, `mutool`, `pdfimages`). |
+| `crates/sambig2-pdf-core/benches/encoding_bench.rs` | Criterion benchmarks for MQ, Generic/Refinement regions, CC, clustering, Wolf-Jolion, and end-to-end pipelines. |
+| `crates/sambig2-pdf-cli/src/main.rs` | `sambig2-lossless` CLI (`clap`, `image`, `tracing-subscriber`). |
+| `crates/sambig2-pdf-wasm/src/lib.rs` | Thin `wasm-bindgen` streaming `PdfSession` binding (no image decoders). |
+| `extension/` | Cross-browser WXT + TypeScript MV3 extension (`sidepanel`, `offscreen`, `background`, `picker`, `decodeImageToPixels`, `pnpm-workspace.yaml`). |
+| `scripts/bwrap-pnpm.sh` | Bubblewrap (`bwrap`) Node sandbox isolating `pnpm` installs and offline WXT extension builds from host credentials and `crates/`. |
 | `rustfmt.toml` | Nightly formatting rules (`max_width = 100`, `group_imports = "StdExternalCrate"`, `imports_granularity = "Crate"`). |
 | `deny.toml` | `cargo-deny` advisory, license allowlist, and crates.io-only source policy. |
 | `release.sh` | Full pre-release verification gate script. |
 
 ## Feature Matrix & Compilation Rules
 
-Always verify that library code compiles across feature combinations:
+Always verify that core library code compiles across feature and target combinations:
 
-- `--no-default-features` (core pure-Rust library: only `pdf-writer` and `xmp-writer`)
-- `--no-default-features --features tracing` (library with structured `tracing` diagnostics)
-- `--all-features` (library + `sambig2-lossless` CLI binary)
+- `-p sambig2-pdf-core --no-default-features` (core in-memory library: only `pdf-writer` and `xmp-writer`)
+- `-p sambig2-pdf-core --target wasm32-unknown-unknown --no-default-features` (Wasm compatibility)
+- `-p sambig2-pdf-core --all-features` (with `fs` and `tracing`)
+- `--workspace --all-features` (core + CLI + Wasm crates)
 
-Use `trace_debug!` in `src/lib.rs` (or gate directly with `#[cfg(feature = "tracing")]`) so `--no-default-features` never references `tracing`.
+Use `trace_debug!` in `crates/sambig2-pdf-core/src/lib.rs` (or gate directly with `#[cfg(feature = "tracing")]`) so `--no-default-features` never references `tracing`, and keep filesystem/wall-clock APIs gated out on `wasm32`.
 
 ## Formatting, Lints & Documentation Standards
 
@@ -91,25 +86,36 @@ Run these as standalone commands matching `release.sh`:
 ```bash
 # Formatting & lints
 cargo fmt --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo check --no-default-features
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo check -p sambig2-pdf-core --target wasm32-unknown-unknown --no-default-features
 
 # Dependency & unused-dependency audits
-cargo deny check
-cargo +nightly udeps --all-targets
+cargo deny --color never check --hide-inclusion-graph
+cargo +nightly udeps --workspace --all-targets
 
 # Unit + integration tests (release mode matches production performance & bitstreams)
-cargo test --release --all-features
+cargo test --workspace --release --all-features
 
 # Documentation check (broken links / missing docs / doc_markdown)
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
 
 # Miri verification (no-default-features avoids external image/CLI overhead)
-cargo +nightly miri test --no-default-features --lib
-cargo +nightly miri test --no-default-features --test lossless_integration
+cargo +nightly miri test -p sambig2-pdf-core --no-default-features --lib
+cargo +nightly miri test -p sambig2-pdf-core --no-default-features --test lossless_integration
 
 # Quick benchmark smoke run
-cargo bench --bench encoding_bench -- --warm-up-time 0.5 --measurement-time 1.0 --sample-size 30
+cargo bench -p sambig2-pdf-core --bench encoding_bench -- --warm-up-time 0.5 --measurement-time 1.0 --sample-size 30
+
+# Wasm + sandboxed MV3 extension builds (build:wasm runs natively; pnpm/WXT runs inside bwrap)
+wasm-pack build crates/sambig2-pdf-wasm --target web --profile wasm-release --no-opt --no-gitignore --out-dir ../../extension/src/wasm
+./scripts/bwrap-pnpm.sh --self-test
+./scripts/bwrap-pnpm.sh install --frozen-lockfile
+./scripts/bwrap-pnpm.sh audit --prod
+./scripts/bwrap-pnpm.sh audit deprecations
+./scripts/bwrap-pnpm.sh run typecheck
+./scripts/bwrap-pnpm.sh run build
+./scripts/bwrap-pnpm.sh run build:firefox
+./scripts/bwrap-pnpm.sh dlx web-ext lint --source-dir=.output/firefox-mv3 --warnings-as-errors
 ```
 
 ### External Reference Verification

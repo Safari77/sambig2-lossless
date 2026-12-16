@@ -43,10 +43,11 @@ pub use cc::{
 };
 pub use cluster::{ClusterConfig, ClusteredDocument};
 pub use generic::{GenericRegionParams, GenericTemplate};
+#[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
+pub use pdf::write_atomic;
 pub use pdf::{
     PdfMetadata, PdfTimestamp, PdfTimestampError, build_pdf_from_streams,
     build_pdf_from_streams_with_metadata, encode_pdf_document, encode_pdf_document_with_metadata,
-    write_atomic,
 };
 pub use refinement::{RefinementParams, RefinementTemplate};
 pub use residual::{EncodedResidual, ResidualParams, ResidualStrategy};
@@ -245,9 +246,9 @@ pub struct PdfJbig2Streams {
 /// # Examples
 ///
 /// ```
-/// use sambig2_lossless::{BitImage, EncoderConfig, encode_standalone};
+/// use sambig2_pdf_core::{BitImage, EncoderConfig, encode_standalone};
 ///
-/// # fn main() -> Result<(), sambig2_lossless::BitmapError> {
+/// # fn main() -> Result<(), sambig2_pdf_core::BitmapError> {
 /// let mut img = BitImage::try_new(32, 16)?;
 /// img.set_pixel(4, 4, 1);
 /// let jb2 = encode_standalone(&img, &EncoderConfig::default());

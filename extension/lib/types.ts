@@ -1,0 +1,218 @@
+export type BinarizeMode = 'auto' | 'wolfJolion' | 'threshold';
+export type EncodingMode = 'auto' | 'symbolText' | 'genericOnly';
+export type ResidualStrategy = 'auto' | 'genericRegion' | 'refinementRegion';
+
+export interface QueueItem {
+  id: string;
+  order: number;
+  blob: Blob;
+  filename: string;
+  sourceUrl: string;
+  addedAt: number;
+}
+
+export interface TransientJobItem {
+  blob: Blob;
+  filename: string;
+}
+
+export interface TransientJob {
+  jobId: string;
+  items: TransientJobItem[];
+  createdAt: number;
+}
+
+export interface EncoderSettings {
+  binarize: BinarizeMode;
+  wolfWindowSize: number;
+  wolfK: number;
+  threshold: number;
+  despeckleEnabled: boolean;
+  despeckleArea: number;
+  mode: EncodingMode;
+  residual: ResidualStrategy;
+  inlineRefinement: boolean;
+  tpgdon: boolean;
+  dpi: number | null;
+  title: string;
+  author: string;
+  clearQueueAfterExport: boolean;
+}
+
+export const DEFAULT_ENCODER_SETTINGS: EncoderSettings = {
+  binarize: 'auto',
+  wolfWindowSize: 15,
+  wolfK: 0.5,
+  threshold: 128,
+  despeckleEnabled: false,
+  despeckleArea: 10,
+  mode: 'genericOnly',
+  residual: 'auto',
+  inlineRefinement: true,
+  tpgdon: true,
+  dpi: null,
+  title: '',
+  author: '',
+  clearQueueAfterExport: false,
+};
+
+export function toWasmOptionsJson(settings: EncoderSettings): string {
+  const options: Record<string, unknown> = {
+    binarize: settings.binarize,
+    wolfWindowSize: Math.max(1, Math.round(settings.wolfWindowSize)),
+    wolfK: Number.isFinite(settings.wolfK) ? settings.wolfK : 0.5,
+    threshold: Math.min(255, Math.max(0, Math.round(settings.threshold))),
+    mode: settings.mode,
+    residual: settings.residual,
+    inlineRefinement: settings.inlineRefinement,
+    tpgdon: settings.tpgdon,
+  };
+
+  if (settings.despeckleEnabled && settings.despeckleArea > 1) {
+    options.despeckleArea = Math.round(settings.despeckleArea);
+  }
+  if (settings.dpi !== null && Number.isFinite(settings.dpi) && settings.dpi > 0) {
+    options.dpi = Math.round(settings.dpi);
+  }
+  const title = settings.title.trim();
+  if (title.length > 0) {
+    options.title = title;
+  }
+  const author = settings.author.trim();
+  if (author.length > 0) {
+    options.author = author;
+  }
+
+  return JSON.stringify(options);
+}
+
+export interface EncodeInputPage {
+  blob: Blob;
+  filename: string;
+}
+
+export interface WorkerEncodeRequest {
+  type: 'ENCODE_PAGES';
+  jobId: string;
+  pages: EncodeInputPage[];
+  optionsJson: string;
+}
+
+export interface WorkerPreviewRequest {
+  type: 'PREVIEW_PAGE';
+  requestId: number;
+  itemId: string;
+  blob?: Blob;
+  optionsJson: string;
+}
+
+export interface WorkerPreviewClearRequest {
+  type: 'PREVIEW_CLEAR';
+}
+
+export type WorkerInMessage =
+  | WorkerEncodeRequest
+  | WorkerPreviewRequest
+  | WorkerPreviewClearRequest;
+
+export type WorkerStage = 'decoding' | 'binarizing' | 'encoding';
+
+export interface WorkerProgressMessage {
+  type: 'PROGRESS';
+  jobId: string;
+  stage: WorkerStage;
+  pageIndex: number;
+  totalPages: number;
+  filename: string;
+}
+
+export interface WorkerDoneMessage {
+  type: 'DONE';
+  jobId: string;
+  pdfBuffer: ArrayBuffer;
+  byteLength: number;
+  pageCount: number;
+  rawBitmapBytes: number;
+  elapsedMs: number;
+}
+
+export interface WorkerErrorMessage {
+  type: 'ERROR';
+  jobId: string;
+  code: string;
+  message: string;
+}
+
+export interface WorkerPreviewDoneMessage {
+  type: 'PREVIEW_DONE';
+  requestId: number;
+  itemId: string;
+  bitmap: ImageBitmap;
+  width: number;
+  height: number;
+  foregroundPixels: number;
+  usedExactBinary: boolean;
+  despeckledPixels: number;
+  elapsedMs: number;
+}
+
+export interface WorkerPreviewErrorMessage {
+  type: 'PREVIEW_ERROR';
+  requestId: number;
+  code: string;
+  message: string;
+}
+
+export type WorkerOutMessage =
+  | WorkerProgressMessage
+  | WorkerDoneMessage
+  | WorkerErrorMessage
+  | WorkerPreviewDoneMessage
+  | WorkerPreviewErrorMessage;
+
+export interface OffscreenEncodeRequest {
+  target: 'offscreen';
+  type: 'OFFSCREEN_ENCODE_JOB';
+  source: 'queue' | 'transient';
+  jobId: string;
+  settings: EncoderSettings;
+}
+
+export interface OffscreenRevokeRequest {
+  target: 'offscreen';
+  type: 'OFFSCREEN_REVOKE_URL';
+  blobUrl: string;
+}
+
+export type OffscreenRequest = OffscreenEncodeRequest | OffscreenRevokeRequest;
+
+export type OffscreenEncodeResponse =
+  | {
+      ok: true;
+      blobUrl: string;
+      byteLength: number;
+      pageCount: number;
+      rawBitmapBytes: number;
+      elapsedMs: number;
+    }
+  | {
+      ok: false;
+      code: string;
+      message: string;
+    };
+
+export interface PickedImagePayload {
+  url: string;
+  filename: string;
+  dataUrl?: string;
+}
+
+export type BackgroundRuntimeMessage =
+  | { type: 'QUEUE_SYNC_BADGE' }
+  | { type: 'QUEUE_UPDATED'; count: number }
+  | { type: 'PICKER_START' }
+  | {
+      type: 'PICKER_SUBMIT';
+      action: 'queue' | 'build';
+      items: PickedImagePayload[];
+    };

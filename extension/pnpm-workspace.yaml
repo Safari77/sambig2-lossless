@@ -1,0 +1,18 @@
+packages:
+  - '.'
+
+# Block packages published less than 3 days (4320 minutes) ago
+minimumReleaseAge: 4320
+minimumReleaseAgeStrict: true
+
+# Fail install if a dependency tries to run an unapproved build script
+strictDepBuilds: true
+
+# Explicitly allow or deny dependency lifecycle build scripts (replaces removed onlyBuiltDependencies in pnpm 11+)
+allowBuilds: {}
+
+# Prevent transitive deps from pulling git repos or arbitrary tarball URLs
+blockExoticSubdeps: true
+
+# Reject releases that downgrade from trusted publishing or provenance
+trustPolicy: no-downgrade

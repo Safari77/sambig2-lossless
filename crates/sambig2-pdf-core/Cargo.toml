@@ -1,0 +1,30 @@
+[package]
+name = "sambig2-pdf-core"
+version.workspace = true
+publish = false
+edition.workspace = true
+license.workspace = true
+description = "Clean-room pure-Rust lossless JBIG2 (ITU-T T.88) encoder and PDF/A-2b writer"
+keywords = ["jbig2", "image", "encode", "codec", "lossless"]
+categories = ["compression", "encoding", "multimedia::images"]
+repository.workspace = true
+
+[features]
+default = []
+fs = []
+tracing = ["dep:tracing"]
+
+[[bench]]
+name = "encoding_bench"
+harness = false
+
+[dependencies]
+pdf-writer = "0.15"
+xmp-writer = "0.3"
+tracing = { version = "0.1", optional = true }
+
+[dev-dependencies]
+criterion = { version = "0.8", features = ["html_reports"] }
+
+[lints]
+workspace = true
