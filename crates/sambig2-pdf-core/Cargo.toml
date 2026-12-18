@@ -19,7 +19,7 @@ name = "encoding_bench"
 harness = false
 
 [dependencies]
-pdf-writer = "0.15"
+pdf-writer = "0.16"
 xmp-writer = "0.3"
 tracing = { version = "0.1", optional = true }
 
