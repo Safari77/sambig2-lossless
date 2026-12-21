@@ -1,0 +1,9 @@
+# Workspace-level cargo-release configuration.
+# Updates extension/package.json in lockstep with Cargo.toml [workspace.package].version
+# during `cargo release` without invoking any external shell or Node hooks.
+#
+# Paths in `pre-release-replacements` are resolved relative to each crate directory
+# (`crates/*`), so `../../extension/package.json` resolves to the repo's extension manifest.
+pre-release-replacements = [
+  { file = "../../extension/package.json", search = '(?m)^  "version": "[^"]+",$', replace = '  "version": "{{version}}",', exactly = 1 },
+]
