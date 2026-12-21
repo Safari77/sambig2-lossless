@@ -43,6 +43,9 @@ jobs:
     name: Build & Verify Reproducible Firefox Extension (Ubuntu 24.04 ARM64)
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      zip_name: ${{ steps.meta.outputs.zip_name }}
 
     steps:
       - name: Checkout repository
@@ -51,15 +54,19 @@ jobs:
           fetch-depth: 1
 
       - name: Verify host architecture and version sync
+        id: meta
         run: |
           uname -a
           test "$(uname -m)" = "aarch64"
           node scripts/sync-version.mjs --check
           VERSION="$(node scripts/sync-version.mjs --print)"
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          ZIP_NAME="sambig2_lossless_jbig2_pdf_a-2b-${VERSION}.zip"
           echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
           echo "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}" >> "$GITHUB_ENV"
-          echo "ZIP_NAME=sambig2_lossless_jbig2_pdf_a-2b-${VERSION}.zip" >> "$GITHUB_ENV"
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "zip_name=${ZIP_NAME}" >> "$GITHUB_OUTPUT"
 
       - name: Install pinned Rust toolchain (${{ env.RUST_VERSION }} + wasm32-unknown-unknown)
         run: |
@@ -211,4 +218,68 @@ jobs:
             echo "  extension/.output/artifacts/${ZIP_NAME}"
             echo "Expected SHA-256: ${zip_sha}"
             echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  draft-release:
+    name: Attach Artifacts to Draft GitHub Release
+    needs: build-firefox-amo
+    if: startsWith(github.ref, 'refs/tags/v') && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download verified AMO build artifacts
+        uses: actions/download-artifact@v7
+        with:
+          name: firefox-amo-reproducible-${{ needs.build-firefox-amo.outputs.version }}-arm64
+          path: dist
+
+      - name: Create or update Draft GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ github.ref_name }}
+          VERSION: ${{ needs.build-firefox-amo.outputs.version }}
+          ZIP_NAME: ${{ needs.build-firefox-amo.outputs.zip_name }}
+        run: |
+          set -euo pipefail
+          assets=(
+            "dist/${ZIP_NAME}"
+            "dist/sambig2-lossless-${VERSION}-amo-source.tar.gz"
+            "dist/SHA256SUMS.txt"
+          )
+
+          for asset in "${assets[@]}"; do
+            test -f "$asset"
+          done
+
+          if is_draft="$(gh release view "$TAG_NAME" --json isDraft --jq '.isDraft' 2>/dev/null)"; then
+            if [ "$is_draft" != "true" ]; then
+              echo "::error::Release ${TAG_NAME} is already published and immutable; assets can only be attached to a draft release before publishing."
+              exit 1
+            fi
+            echo "[release] Uploading assets to existing draft release ${TAG_NAME}..."
+            gh release upload "$TAG_NAME" "${assets[@]}" --clobber
+          else
+            echo "[release] Creating draft release ${TAG_NAME} with verified assets..."
+            gh release create "$TAG_NAME" "${assets[@]}" \
+              --draft \
+              --verify-tag \
+              --title "${TAG_NAME}" \
+              --generate-notes
+          fi
+
+          release_url="$(gh release view "$TAG_NAME" --json url --jq '.url')"
+          {
+            echo "## Draft GitHub Release (${TAG_NAME})"
+            echo ""
+            echo "Attached verified Firefox AMO build artifacts to the **draft** release (compatible with GitHub Immutable Releases):"
+            echo ""
+            echo "- \`${ZIP_NAME}\`"
+            echo "- \`sambig2-lossless-${VERSION}-amo-source.tar.gz\`"
+            echo "- \`SHA256SUMS.txt\`"
+            echo ""
+            echo "Review release notes and attach any additional assets before publishing: ${release_url}"
           } >> "$GITHUB_STEP_SUMMARY"
