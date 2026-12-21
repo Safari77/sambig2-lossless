@@ -7,12 +7,13 @@
 
 #![deny(unsafe_code)]
 
-use std::{error::Error, fmt};
+use std::{borrow::Cow, error::Error, fmt};
 
 use sambig2_pdf_core::{
-    BitImage, ConnectedComponentsConfig, EncoderConfig, EncodingMode, PdfMetadata, PdfTimestamp,
-    ResidualStrategy, WolfJolionConfig, encode_pdf_document_with_metadata,
-    fixed_threshold_binarize, remove_small_components, try_convert_already_binary_luma,
+    BitImage, ConnectedComponentsConfig, DcciParams, EncoderConfig, EncodingMode, GrayscaleMode,
+    GrayscaleOptions, PdfMetadata, PdfTimestamp, ResidualStrategy, WolfJolionConfig,
+    encode_pdf_document_with_metadata, fixed_threshold_binarize, remove_small_components,
+    rgba_to_grayscale, try_convert_already_binary_luma, upscale_dcci_2x_with_params,
     wolf_jolion_binarize,
 };
 use serde::Deserialize;
@@ -77,6 +78,85 @@ impl From<ResidualStrategyOption> for ResidualStrategy {
     }
 }
 
+/// Color-to-grayscale conversion strategy exposed to browser callers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GrayscaleModeOption {
+    /// ITU-R BT.709 perceptual luma matching sRGB / browser Canvas primaries.
+    #[default]
+    Bt709,
+    /// ITU-R BT.601 luma matching legacy JPEG `YCbCr`.
+    Bt601,
+    /// `min(R, G, B)` — boosts contrast of colored inks on white paper.
+    MinChannel,
+    /// `max(R, G, B)` — drops out colored highlighters/stamps over black ink.
+    MaxChannel,
+    /// Red channel only — drops out red form lines/stamps.
+    RedChannel,
+    /// Green channel only — fast luma approximation with low Bayer-sensor noise.
+    GreenChannel,
+    /// Blue channel only — drops out blue ruled lines.
+    BlueChannel,
+    /// Projects RGB onto its 1st principal component and maps background toward white.
+    AutoPca,
+}
+
+impl From<GrayscaleModeOption> for GrayscaleMode {
+    fn from(mode: GrayscaleModeOption) -> Self {
+        match mode {
+            GrayscaleModeOption::Bt709 => Self::Bt709,
+            GrayscaleModeOption::Bt601 => Self::Bt601,
+            GrayscaleModeOption::MinChannel => Self::MinChannel,
+            GrayscaleModeOption::MaxChannel => Self::MaxChannel,
+            GrayscaleModeOption::RedChannel => Self::RedChannel,
+            GrayscaleModeOption::GreenChannel => Self::GreenChannel,
+            GrayscaleModeOption::BlueChannel => Self::BlueChannel,
+            GrayscaleModeOption::AutoPca => Self::AutoPca,
+        }
+    }
+}
+
+const fn default_dcci_threshold() -> f32 {
+    1.15
+}
+
+const fn default_dcci_exponent() -> u32 {
+    5
+}
+
+const fn default_dcci_zoom_ratio() -> u32 {
+    DcciParams::SUPPORTED_ZOOM_RATIO
+}
+
+/// DCCI upscaling parameters accepted inside [`SessionOptions`].
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
+pub struct DcciOptions {
+    /// Edge-dominance ratio threshold `T` (default `1.15`, must be finite and `>= 1.0`).
+    #[serde(default = "default_dcci_threshold")]
+    pub threshold: f32,
+    /// Gradient weighting exponent `k` (default `5`).
+    #[serde(default = "default_dcci_exponent")]
+    pub exponent: u32,
+    /// Upscaling zoom factor (currently only `2` is supported).
+    #[serde(default = "default_dcci_zoom_ratio")]
+    pub zoom_ratio: u32,
+}
+
+impl Default for DcciOptions {
+    fn default() -> Self {
+        Self {
+            threshold: default_dcci_threshold(),
+            exponent: default_dcci_exponent(),
+            zoom_ratio: default_dcci_zoom_ratio(),
+        }
+    }
+}
+
+const fn default_alpha_matte() -> u8 {
+    255
+}
+
 const fn default_wolf_window_size() -> u32 {
     15
 }
@@ -97,6 +177,15 @@ const fn default_true() -> bool {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionOptions {
+    /// Color-to-grayscale conversion strategy applied before upscaling/binarization.
+    pub grayscale_mode: GrayscaleModeOption,
+    /// Background matte gray level (`0..=255`, default `255`) for compositing translucent RGBA pixels.
+    #[serde(default = "default_alpha_matte")]
+    pub alpha_matte: u8,
+    /// Inverts grayscale luminance (`255 - y`) for light-on-dark images before upscaling/binarization.
+    pub invert: bool,
+    /// Optional 2x DCCI grayscale upscaling configuration applied prior to binarization.
+    pub dcci: Option<DcciOptions>,
     /// Binarization mode (`"auto"`, `"wolfJolion"`, or `"threshold"`).
     pub binarize: BinarizeMode,
     /// Wolf-Jolion adaptive window size in pixels (default `15`).
@@ -137,6 +226,10 @@ pub struct SessionOptions {
 impl Default for SessionOptions {
     fn default() -> Self {
         Self {
+            grayscale_mode: GrayscaleModeOption::Bt709,
+            alpha_matte: default_alpha_matte(),
+            invert: false,
+            dcci: None,
             binarize: BinarizeMode::Auto,
             wolf_window_size: default_wolf_window_size(),
             wolf_k: default_wolf_k(),
@@ -230,6 +323,8 @@ pub struct BinarizeOutcome {
 /// Pure-Rust streaming PDF encoding state shared between unit tests and [`PdfSession`].
 #[derive(Debug)]
 pub struct SessionCore {
+    grayscale_options: GrayscaleOptions,
+    dcci: Option<DcciParams>,
     binarize: BinarizeMode,
     wolf_config: WolfJolionConfig,
     threshold: u8,
@@ -268,6 +363,19 @@ impl SessionCore {
         let wolf_config = WolfJolionConfig::new(opts.wolf_window_size, opts.wolf_k)
             .map_err(|err| SessionError::InvalidOptions(err.to_string()))?;
 
+        let dcci = match opts.dcci {
+            Some(d) => Some(
+                DcciParams::new(d.threshold, d.exponent, d.zoom_ratio)
+                    .map_err(|err| SessionError::InvalidOptions(err.to_string()))?,
+            ),
+            None => None,
+        };
+
+        let grayscale_options = GrayscaleOptions::new()
+            .with_mode(opts.grayscale_mode.into())
+            .with_alpha_matte(opts.alpha_matte)
+            .with_invert(opts.invert);
+
         let creation_date = match opts.creation_date.as_deref() {
             Some(raw) if !raw.trim().is_empty() => Some(
                 raw.parse::<PdfTimestamp>()
@@ -296,6 +404,8 @@ impl SessionCore {
         };
 
         Ok(Self {
+            grayscale_options,
+            dcci,
             binarize: opts.binarize,
             wolf_config,
             threshold: opts.threshold,
@@ -345,17 +455,44 @@ impl SessionCore {
         let rgba_len =
             pixel_count.checked_mul(4).ok_or(SessionError::InvalidDimensions { width, height })?;
 
-        let (mut bit_img, used_exact_binary) = if pixels.len() == pixel_count {
-            self.binarize_luma_with_info(pixels, width, height)?
+        let luma: Cow<'_, [u8]> = if pixels.len() == pixel_count {
+            if self.grayscale_options.invert {
+                Cow::Owned(pixels.iter().map(|&y| y ^ 0xFF).collect())
+            } else {
+                Cow::Borrowed(pixels)
+            }
         } else if pixels.len() == rgba_len {
-            let luma = rgba_to_luma_white_bg(pixels, pixel_count);
-            self.binarize_luma_with_info(&luma, width, height)?
+            let converted = rgba_to_grayscale(pixels, self.grayscale_options)
+                .map_err(|err| SessionError::BinarizationFailed(err.to_string()))?;
+            Cow::Owned(converted)
         } else {
             return Err(SessionError::InvalidPixelBuffer {
                 expected_luma: pixel_count,
                 expected_rgba: rgba_len,
                 actual: pixels.len(),
             });
+        };
+
+        let (mut bit_img, used_exact_binary) = if let Some(dcci) = self.dcci {
+            let up_w = width
+                .checked_mul(dcci.zoom_ratio)
+                .ok_or(SessionError::InvalidDimensions { width, height })?;
+            let up_h = height
+                .checked_mul(dcci.zoom_ratio)
+                .ok_or(SessionError::InvalidDimensions { width, height })?;
+            let upscaled =
+                upscale_dcci_2x_with_params(&luma, width as usize, height as usize, dcci)
+                    .map_err(|err| SessionError::BinarizationFailed(err.to_string()))?;
+            drop(luma);
+
+            let scaled_wolf = WolfJolionConfig::new(
+                dcci.scaled_wolf_window_size(self.wolf_config.window_size),
+                self.wolf_config.k,
+            )
+            .map_err(|err| SessionError::BinarizationFailed(err.to_string()))?;
+            self.binarize_luma_with_info(&upscaled, up_w, up_h, &scaled_wolf)?
+        } else {
+            self.binarize_luma_with_info(&luma, width, height, &self.wolf_config)?
         };
 
         let despeckled_pixels = match self.despeckle_area {
@@ -388,6 +525,7 @@ impl SessionCore {
         luma: &[u8],
         width: u32,
         height: u32,
+        wolf_config: &WolfJolionConfig,
     ) -> Result<(BitImage, bool), SessionError> {
         let res = match self.binarize {
             BinarizeMode::Auto => {
@@ -396,12 +534,11 @@ impl SessionCore {
                 {
                     Ok((exact, true))
                 } else {
-                    wolf_jolion_binarize(luma, width, height, &self.wolf_config)
-                        .map(|img| (img, false))
+                    wolf_jolion_binarize(luma, width, height, wolf_config).map(|img| (img, false))
                 }
             }
             BinarizeMode::WolfJolion => {
-                wolf_jolion_binarize(luma, width, height, &self.wolf_config).map(|img| (img, false))
+                wolf_jolion_binarize(luma, width, height, wolf_config).map(|img| (img, false))
             }
             BinarizeMode::Threshold => {
                 fixed_threshold_binarize(luma, width, height, self.threshold)
@@ -441,29 +578,6 @@ impl SessionCore {
 
         Ok(encode_pdf_document_with_metadata(&self.pages, &self.encoder_config, &metadata))
     }
-}
-
-/// Converts RGBA pixels into 8-bit Rec. 709 luma, alpha-composited onto opaque white (`#ffffff`).
-fn rgba_to_luma_white_bg(rgba: &[u8], pixel_count: usize) -> Vec<u8> {
-    let mut luma = Vec::with_capacity(pixel_count);
-    for &[r, g, b, a] in rgba.as_chunks::<4>().0 {
-        let (cr, cg, cb) = if a == 255 {
-            (u32::from(r), u32::from(g), u32::from(b))
-        } else if a == 0 {
-            (255u32, 255u32, 255u32)
-        } else {
-            let alpha = u32::from(a);
-            let inv_white = 255u32 * (255u32 - alpha);
-            (
-                (u32::from(r) * alpha + inv_white + 127) / 255,
-                (u32::from(g) * alpha + inv_white + 127) / 255,
-                (u32::from(b) * alpha + inv_white + 127) / 255,
-            )
-        };
-        let y = ((2126 * cr + 7152 * cg + 722 * cb + 5000) / 10_000) as u8;
-        luma.push(y);
-    }
-    luma
 }
 
 fn current_utc_timestamp() -> PdfTimestamp {
@@ -883,6 +997,63 @@ mod tests {
         assert!(despeck_out.used_exact_binary);
         assert_eq!(despeck_out.despeckled_pixels, 1);
         assert_eq!(despeck_out.bitmap.pixel(5, 5), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn dcci_and_grayscale_options_validate_and_upscale_before_binarizing()
+    -> Result<(), SessionError> {
+        // Unsupported zoom ratios and invalid threshold must fail option validation.
+        assert!(matches!(
+            SessionCore::from_options_json(Some(r#"{"dcci":{"zoomRatio":3}}"#)),
+            Err(SessionError::InvalidOptions(_))
+        ));
+        assert!(matches!(
+            SessionCore::from_options_json(Some(r#"{"dcci":{"zoomRatio":1}}"#)),
+            Err(SessionError::InvalidOptions(_))
+        ));
+        assert!(matches!(
+            SessionCore::from_options_json(Some(r#"{"dcci":{"threshold":0.9}}"#)),
+            Err(SessionError::InvalidOptions(_))
+        ));
+
+        // Isoluminant red-orange stroke on teal background converted via AutoPCA then 2x DCCI.
+        let (w, h) = (24u32, 24u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                if (6..18).contains(&y) && (9..14).contains(&x) {
+                    rgba.extend_from_slice(&[228, 114, 15, 255]);
+                } else {
+                    rgba.extend_from_slice(&[60, 150, 140, 255]);
+                }
+            }
+        }
+
+        let opts = r#"{
+            "grayscaleMode": "autoPca",
+            "dcci": { "threshold": 1.25, "exponent": 3, "zoomRatio": 2 },
+            "binarize": "wolfJolion",
+            "wolfWindowSize": 15,
+            "wolfK": 0.5
+        }"#;
+        let sess = SessionCore::from_options_json(Some(opts))?;
+        let out = sess.binarize_pixels(&rgba, w, h)?;
+        assert_eq!(out.bitmap.width(), w * 2);
+        assert_eq!(out.bitmap.height(), h * 2);
+        assert_eq!(out.bitmap.pixel(2, 2), 0, "background corner must be white");
+        assert_eq!(out.bitmap.pixel(22, 24), 1, "upscaled stroke core must be black");
+
+        // Light-on-dark transparent RGBA with black alpha matte and invert.
+        let dark_rgba = [255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 255];
+        let inv_sess = SessionCore::from_options_json(Some(
+            r#"{"alphaMatte":0,"invert":true,"binarize":"auto"}"#,
+        ))?;
+        let inv_out = inv_sess.binarize_pixels(&dark_rgba, 2, 2)?;
+        assert_eq!(inv_out.bitmap.pixel(0, 0), 1);
+        assert_eq!(inv_out.bitmap.pixel(1, 0), 0);
+        assert_eq!(inv_out.bitmap.pixel(0, 1), 0);
+        assert_eq!(inv_out.bitmap.pixel(1, 1), 1);
         Ok(())
     }
 }

@@ -267,3 +267,75 @@ fn cli_cc_flag_removes_stray_pixels_after_binarization() -> Result<(), Box<dyn E
 
     Ok(())
 }
+
+#[test]
+fn cli_dcci_upscales_2x_scales_wolf_window_and_rejects_other_zoom_ratios()
+-> Result<(), Box<dyn Error>> {
+    let bin = env!("CARGO_BIN_EXE_sambig2-lossless");
+    let pid = std::process::id();
+
+    // Color PPM with isoluminant red-orange stroke on teal background (tests grayscale-before-DCCI).
+    let (w, h) = (32u32, 24u32);
+    let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+    for y in 0..h {
+        for x in 0..w {
+            if (6..18).contains(&y) && (12..18).contains(&x) {
+                ppm.extend_from_slice(&[228, 114, 15]);
+            } else {
+                ppm.extend_from_slice(&[60, 150, 140]);
+            }
+        }
+    }
+
+    let in_ppm = tmp_path(&format!("jbig2_cli_dcci_{pid}.ppm"));
+    let out_jb2 = tmp_path(&format!("jbig2_cli_dcci_{pid}.jb2"));
+    std::fs::write(&in_ppm, &ppm)?;
+
+    let ok_res = Command::new(bin)
+        .env("NO_COLOR", "1")
+        .arg(&in_ppm)
+        .arg("-o")
+        .arg(&out_jb2)
+        .arg("--grayscale")
+        .arg("auto-pca")
+        .arg("--dcci")
+        .arg("threshold=1.3,exponent=3,zoom=2")
+        .arg("-vv")
+        .output()?;
+    assert!(
+        ok_res.status.success(),
+        "CLI with --dcci failed: {}",
+        String::from_utf8_lossy(&ok_res.stderr)
+    );
+    let stderr_ok = String::from_utf8_lossy(&ok_res.stderr);
+    assert!(
+        stderr_ok.contains("scaled_wolf_window=31"),
+        "expected scaled Wolf-Jolion window 31 in debug log, got: {stderr_ok}"
+    );
+
+    let jb2_bytes = std::fs::read(&out_jb2)?;
+    if let Some(decoded) = decode_jb2_jbig2dec(&jb2_bytes)? {
+        assert_eq!((decoded.width(), decoded.height()), (w * 2, h * 2));
+        assert_eq!(decoded.pixel(2, 2), 0);
+        assert_eq!(decoded.pixel(30, 24), 1);
+    }
+
+    // Unsupported zoom ratio must exit non-zero with a clear error message.
+    let bad_zoom = Command::new(bin)
+        .arg(&in_ppm)
+        .arg("-o")
+        .arg(&out_jb2)
+        .arg("--dcci")
+        .arg("threshold=1.15,exponent=5,zoom=3")
+        .output()?;
+    assert!(!bad_zoom.status.success(), "zoom=3 must fail");
+    let bad_stderr = String::from_utf8_lossy(&bad_zoom.stderr);
+    assert!(
+        bad_stderr.contains("zoom ratio 3"),
+        "expected zoom ratio error message, got: {bad_stderr}"
+    );
+
+    let _ = std::fs::remove_file(&in_ppm);
+    let _ = std::fs::remove_file(&out_jb2);
+    Ok(())
+}

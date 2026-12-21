@@ -461,6 +461,47 @@ body {
   gap: 6px;
 }
 
+.grayscale-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dcci-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-alt);
+}
+
+.dcci-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.dcci-presets {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dcci-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dcci-hint {
+  margin: 0;
+  font-size: 11px;
+  color: var(--muted);
+}
+
 .wolf-header {
   display: flex;
   align-items: center;

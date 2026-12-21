@@ -95,6 +95,74 @@
           <h2>Encoder Options</h2>
         </summary>
         <div class="settings-grid">
+          <div class="grayscale-section">
+            <label class="field">
+              <span>Grayscale Conversion (Before Upscaling)</span>
+              <select id="opt-grayscale-mode">
+                <option value="bt709">BT.709 Luma (Default)</option>
+                <option value="bt601">BT.601 Luma (Legacy JPEG)</option>
+                <option value="minChannel">Min Channel (Boost Colored Ink)</option>
+                <option value="maxChannel">Max Channel (Drop Highlighters)</option>
+                <option value="redChannel">Red Channel (Drop Red Forms)</option>
+                <option value="greenChannel">Green Channel (Low Sensor Noise)</option>
+                <option value="blueChannel">Blue Channel (Drop Blue Lines)</option>
+                <option value="autoPca">Auto PCA (Isoluminant Contrast)</option>
+              </select>
+            </label>
+            <div class="field-row">
+              <label class="field">
+                <span>Alpha Matte (0–255)</span>
+                <input id="opt-alpha-matte" type="number" min="0" max="255" step="1" value="255" />
+              </label>
+              <label class="field checkbox-inline">
+                <input id="opt-invert" type="checkbox" />
+                <span>Invert (Dark UI)</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="dcci-box">
+            <div class="dcci-header">
+              <label class="checkbox-label">
+                <input id="opt-dcci-enabled" type="checkbox" />
+                <span>DCCI 2× Grayscale Upscale</span>
+              </label>
+              <div id="dcci-presets" class="dcci-presets" hidden>
+                <button id="opt-dcci-preset-crisp" type="button" class="link-btn wolf-reset-btn">
+                  Crisp Scan
+                </button>
+                <button id="opt-dcci-preset-noisy" type="button" class="link-btn wolf-reset-btn">
+                  Noisy Photo
+                </button>
+              </div>
+            </div>
+            <div id="dcci-fields" class="dcci-fields" hidden>
+              <label class="field">
+                <span>Zoom Ratio</span>
+                <select id="opt-dcci-zoom">
+                  <option value="2" selected>2× (DCCI Grayscale)</option>
+                </select>
+              </label>
+              <div class="field-row">
+                <div class="field">
+                  <label for="opt-dcci-threshold">Threshold (T)</label>
+                  <div class="slider-control">
+                    <input id="opt-dcci-threshold-range" type="range" min="1.0" max="2.0" step="0.05" value="1.15" aria-label="DCCI edge threshold slider" />
+                    <input id="opt-dcci-threshold" type="number" min="1.0" max="5.0" step="0.05" value="1.15" />
+                  </div>
+                </div>
+                <div class="field">
+                  <label for="opt-dcci-exponent">Exponent (k)</label>
+                  <div class="slider-control">
+                    <input id="opt-dcci-exponent-range" type="range" min="0" max="10" step="1" value="5" aria-label="DCCI exponent slider" />
+                    <input id="opt-dcci-exponent" type="number" min="0" max="16" step="1" value="5" />
+                  </div>
+                </div>
+              </div>
+              <p id="dcci-wolf-hint" class="dcci-hint"></p>
+            </div>
+          </div>
+
           <label class="field">
             <span>Binarization</span>
             <select id="opt-binarize">

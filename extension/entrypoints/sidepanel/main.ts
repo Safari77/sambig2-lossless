@@ -16,6 +16,7 @@ import type {
   BinarizeMode,
   EncoderSettings,
   EncodingMode,
+  GrayscaleMode,
   QueueItem,
   ResidualStrategy,
   WorkerProgressMessage,
@@ -40,6 +41,21 @@ const clearBtn = mustEl<HTMLButtonElement>('clear-btn');
 const emptyState = mustEl<HTMLDivElement>('empty-state');
 const queueList = mustEl<HTMLUListElement>('queue-list');
 const buildBtn = mustEl<HTMLButtonElement>('build-btn');
+
+const optGrayscaleMode = mustEl<HTMLSelectElement>('opt-grayscale-mode');
+const optAlphaMatte = mustEl<HTMLInputElement>('opt-alpha-matte');
+const optInvert = mustEl<HTMLInputElement>('opt-invert');
+const optDcciEnabled = mustEl<HTMLInputElement>('opt-dcci-enabled');
+const dcciPresets = mustEl<HTMLDivElement>('dcci-presets');
+const optDcciPresetCrisp = mustEl<HTMLButtonElement>('opt-dcci-preset-crisp');
+const optDcciPresetNoisy = mustEl<HTMLButtonElement>('opt-dcci-preset-noisy');
+const dcciFields = mustEl<HTMLDivElement>('dcci-fields');
+const optDcciZoom = mustEl<HTMLSelectElement>('opt-dcci-zoom');
+const optDcciThresholdRange = mustEl<HTMLInputElement>('opt-dcci-threshold-range');
+const optDcciThreshold = mustEl<HTMLInputElement>('opt-dcci-threshold');
+const optDcciExponentRange = mustEl<HTMLInputElement>('opt-dcci-exponent-range');
+const optDcciExponent = mustEl<HTMLInputElement>('opt-dcci-exponent');
+const dcciWolfHint = mustEl<HTMLParagraphElement>('dcci-wolf-hint');
 
 const optBinarize = mustEl<HTMLSelectElement>('opt-binarize');
 const wolfFields = mustEl<HTMLDivElement>('wolf-fields');
@@ -406,11 +422,27 @@ async function addLocalFiles(files: FileList | File[]): Promise<void> {
   await notifyBadgeSync();
 }
 
+function scaledWolfWindowSize(baseWindow: number, zoomRatio: number): number {
+  return (Math.max(1, Math.round(baseWindow)) * Math.max(1, Math.round(zoomRatio))) | 1;
+}
+
 function updateControlStates(): void {
   const mode = optBinarize.value as BinarizeMode;
   wolfFields.hidden = mode === 'threshold';
   thresholdField.hidden = mode !== 'threshold';
   optDespeckleArea.disabled = !optDespeckleEnabled.checked;
+
+  const dcciOn = optDcciEnabled.checked;
+  dcciFields.hidden = !dcciOn;
+  dcciPresets.hidden = !dcciOn;
+  if (dcciOn) {
+    const baseWin = clampNumber(Math.round(Number(optWolfWindow.value) || 15), 3, 255);
+    const zoom = Math.max(2, Math.round(Number(optDcciZoom.value) || 2));
+    const scaled = scaledWolfWindowSize(baseWin, zoom);
+    dcciWolfHint.textContent = `Wolf-Jolion window auto-scales from ${baseWin}×${baseWin} to ${scaled}×${scaled} at ${zoom}×.`;
+  } else {
+    dcciWolfHint.textContent = '';
+  }
 
   const isGenericOnly = (optMode.value as EncodingMode) === 'genericOnly';
   optResidual.disabled = isGenericOnly;
@@ -420,6 +452,13 @@ function updateControlStates(): void {
 function readFormSettings(): EncoderSettings {
   const dpiParsed = optDpi.value.trim().length > 0 ? Number(optDpi.value) : null;
   return sanitizeSettings({
+    grayscaleMode: optGrayscaleMode.value as GrayscaleMode,
+    alphaMatte: Number(optAlphaMatte.value),
+    invert: optInvert.checked,
+    dcciEnabled: optDcciEnabled.checked,
+    dcciThreshold: Number(optDcciThreshold.value),
+    dcciExponent: Number(optDcciExponent.value),
+    dcciZoomRatio: Number(optDcciZoom.value),
     binarize: optBinarize.value as BinarizeMode,
     wolfWindowSize: Number(optWolfWindow.value),
     wolfK: Number(optWolfK.value),
@@ -438,6 +477,15 @@ function readFormSettings(): EncoderSettings {
 }
 
 function applySettingsToForm(settings: EncoderSettings): void {
+  optGrayscaleMode.value = settings.grayscaleMode;
+  optAlphaMatte.value = String(settings.alphaMatte);
+  optInvert.checked = settings.invert;
+  optDcciEnabled.checked = settings.dcciEnabled;
+  optDcciZoom.value = String(settings.dcciZoomRatio);
+  optDcciThreshold.value = String(settings.dcciThreshold);
+  optDcciThresholdRange.value = String(clampNumber(settings.dcciThreshold, 1.0, 2.0));
+  optDcciExponent.value = String(settings.dcciExponent);
+  optDcciExponentRange.value = String(clampNumber(settings.dcciExponent, 0, 10));
   optBinarize.value = settings.binarize;
   optWolfWindow.value = String(settings.wolfWindowSize);
   optWolfWindowRange.value = String(clampNumber(settings.wolfWindowSize, 3, 101));
@@ -515,8 +563,9 @@ function drawPreviewCanvas(): void {
     return;
   }
 
-  // Always flatten onto opaque white so transparent PNG/WebP regions match Wasm luma extraction.
-  ctx.fillStyle = '#ffffff';
+  // Flatten transparent regions onto the configured alpha matte for Original/Split preview.
+  const matte = clampNumber(Math.round(Number(optAlphaMatte.value) || 255), 0, 255);
+  ctx.fillStyle = `rgb(${matte}, ${matte}, ${matte})`;
   ctx.fillRect(0, 0, w, h);
 
   if (previewViewMode === 'binarized') {
@@ -574,17 +623,52 @@ async function ensureOrigBitmap(item: QueueItem, epoch: number): Promise<void> {
   previewOrigItemId = item.id;
 }
 
+function formatGrayscaleLabel(mode: GrayscaleMode): string {
+  switch (mode) {
+    case 'bt709':
+      return 'BT.709';
+    case 'bt601':
+      return 'BT.601';
+    case 'minChannel':
+      return 'MinCh';
+    case 'maxChannel':
+      return 'MaxCh';
+    case 'redChannel':
+      return 'Red';
+    case 'greenChannel':
+      return 'Green';
+    case 'blueChannel':
+      return 'Blue';
+    case 'autoPca':
+      return 'Auto PCA';
+  }
+}
+
 function formatPreviewPipelineLabel(
   settings: EncoderSettings,
   usedExactBinary: boolean,
 ): string {
+  const parts: string[] = [];
+  if (settings.grayscaleMode !== 'bt709' || settings.invert) {
+    const grayLabel = formatGrayscaleLabel(settings.grayscaleMode);
+    parts.push(settings.invert ? `${grayLabel}+Inv` : grayLabel);
+  }
+  if (settings.dcciEnabled) {
+    parts.push(
+      `DCCI ${settings.dcciZoomRatio}× (T=${settings.dcciThreshold}, k=${settings.dcciExponent})`,
+    );
+  }
   if (usedExactBinary) {
-    return 'Exact 2-color (Wolf-Jolion skipped)';
+    parts.push('Exact 2-color');
+  } else if (settings.binarize === 'threshold') {
+    parts.push(`Threshold (${settings.threshold})`);
+  } else {
+    const effWindow = settings.dcciEnabled
+      ? scaledWolfWindowSize(settings.wolfWindowSize, settings.dcciZoomRatio)
+      : settings.wolfWindowSize;
+    parts.push(`Wolf-Jolion (w=${effWindow}, k=${settings.wolfK})`);
   }
-  if (settings.binarize === 'threshold') {
-    return `Threshold (${settings.threshold})`;
-  }
-  return `Wolf-Jolion (w=${settings.wolfWindowSize}, k=${settings.wolfK})`;
+  return parts.join(' → ');
 }
 
 async function runPreviewRender(): Promise<void> {
@@ -882,6 +966,13 @@ async function init(): Promise<void> {
   });
 
   const settingInputs = [
+    optGrayscaleMode,
+    optAlphaMatte,
+    optInvert,
+    optDcciEnabled,
+    optDcciZoom,
+    optDcciThreshold,
+    optDcciExponent,
     optBinarize,
     optWolfWindow,
     optWolfK,
@@ -898,6 +989,13 @@ async function init(): Promise<void> {
     optAuthor,
   ];
   const binarizeInputs = new Set<HTMLElement>([
+    optGrayscaleMode,
+    optAlphaMatte,
+    optInvert,
+    optDcciEnabled,
+    optDcciZoom,
+    optDcciThreshold,
+    optDcciExponent,
     optBinarize,
     optWolfWindow,
     optWolfK,
@@ -919,8 +1017,69 @@ async function init(): Promise<void> {
     updateControlStates();
   });
 
+  optDcciEnabled.addEventListener('change', () => {
+    updateControlStates();
+  });
+
+  optDcciThresholdRange.addEventListener('input', () => {
+    optDcciThreshold.value = optDcciThresholdRange.value;
+    schedulePreview(120);
+  });
+  optDcciThresholdRange.addEventListener('change', () => {
+    optDcciThreshold.value = optDcciThresholdRange.value;
+    void persistFormSettings();
+    schedulePreview(0);
+  });
+  optDcciThreshold.addEventListener('input', () => {
+    const parsed = Number(optDcciThreshold.value);
+    if (Number.isFinite(parsed)) {
+      optDcciThresholdRange.value = String(clampNumber(parsed, 1.0, 2.0));
+    }
+    schedulePreview(120);
+  });
+
+  optDcciExponentRange.addEventListener('input', () => {
+    optDcciExponent.value = optDcciExponentRange.value;
+    schedulePreview(120);
+  });
+  optDcciExponentRange.addEventListener('change', () => {
+    optDcciExponent.value = optDcciExponentRange.value;
+    void persistFormSettings();
+    schedulePreview(0);
+  });
+  optDcciExponent.addEventListener('input', () => {
+    const parsed = Number(optDcciExponent.value);
+    if (Number.isFinite(parsed)) {
+      optDcciExponentRange.value = String(clampNumber(Math.round(parsed), 0, 10));
+    }
+    schedulePreview(120);
+  });
+
+  optDcciPresetCrisp.addEventListener('click', () => {
+    optDcciThreshold.value = '1.15';
+    optDcciThresholdRange.value = '1.15';
+    optDcciExponent.value = '5';
+    optDcciExponentRange.value = '5';
+    void persistFormSettings();
+    schedulePreview(0);
+  });
+
+  optDcciPresetNoisy.addEventListener('click', () => {
+    optDcciThreshold.value = '1.3';
+    optDcciThresholdRange.value = '1.3';
+    optDcciExponent.value = '3';
+    optDcciExponentRange.value = '3';
+    void persistFormSettings();
+    schedulePreview(0);
+  });
+
+  optAlphaMatte.addEventListener('input', () => {
+    schedulePreview(120);
+  });
+
   optWolfWindowRange.addEventListener('input', () => {
     optWolfWindow.value = optWolfWindowRange.value;
+    updateControlStates();
     schedulePreview(120);
   });
   optWolfWindowRange.addEventListener('change', () => {
@@ -933,6 +1092,7 @@ async function init(): Promise<void> {
     if (Number.isFinite(parsed)) {
       optWolfWindowRange.value = String(clampNumber(Math.round(parsed), 3, 101));
     }
+    updateControlStates();
     schedulePreview(120);
   });
 

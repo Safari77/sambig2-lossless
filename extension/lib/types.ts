@@ -1,3 +1,12 @@
+export type GrayscaleMode =
+  | 'bt709'
+  | 'bt601'
+  | 'minChannel'
+  | 'maxChannel'
+  | 'redChannel'
+  | 'greenChannel'
+  | 'blueChannel'
+  | 'autoPca';
 export type BinarizeMode = 'auto' | 'wolfJolion' | 'threshold';
 export type EncodingMode = 'auto' | 'symbolText' | 'genericOnly';
 export type ResidualStrategy = 'auto' | 'genericRegion' | 'refinementRegion';
@@ -23,6 +32,13 @@ export interface TransientJob {
 }
 
 export interface EncoderSettings {
+  grayscaleMode: GrayscaleMode;
+  alphaMatte: number;
+  invert: boolean;
+  dcciEnabled: boolean;
+  dcciThreshold: number;
+  dcciExponent: number;
+  dcciZoomRatio: number;
   binarize: BinarizeMode;
   wolfWindowSize: number;
   wolfK: number;
@@ -40,6 +56,13 @@ export interface EncoderSettings {
 }
 
 export const DEFAULT_ENCODER_SETTINGS: EncoderSettings = {
+  grayscaleMode: 'bt709',
+  alphaMatte: 255,
+  invert: false,
+  dcciEnabled: false,
+  dcciThreshold: 1.15,
+  dcciExponent: 5,
+  dcciZoomRatio: 2,
   binarize: 'auto',
   wolfWindowSize: 15,
   wolfK: 0.5,
@@ -58,6 +81,9 @@ export const DEFAULT_ENCODER_SETTINGS: EncoderSettings = {
 
 export function toWasmOptionsJson(settings: EncoderSettings): string {
   const options: Record<string, unknown> = {
+    grayscaleMode: settings.grayscaleMode,
+    alphaMatte: Math.min(255, Math.max(0, Math.round(settings.alphaMatte))),
+    invert: settings.invert,
     binarize: settings.binarize,
     wolfWindowSize: Math.max(1, Math.round(settings.wolfWindowSize)),
     wolfK: Number.isFinite(settings.wolfK) ? settings.wolfK : 0.5,
@@ -67,6 +93,17 @@ export function toWasmOptionsJson(settings: EncoderSettings): string {
     inlineRefinement: settings.inlineRefinement,
     tpgdon: settings.tpgdon,
   };
+
+  if (settings.dcciEnabled) {
+    options.dcci = {
+      threshold:
+        Number.isFinite(settings.dcciThreshold) && settings.dcciThreshold >= 1.0
+          ? settings.dcciThreshold
+          : 1.15,
+      exponent: Math.max(0, Math.round(settings.dcciExponent)),
+      zoomRatio: Math.round(settings.dcciZoomRatio),
+    };
+  }
 
   if (settings.despeckleEnabled && settings.despeckleArea > 1) {
     options.despeckleArea = Math.round(settings.despeckleArea);

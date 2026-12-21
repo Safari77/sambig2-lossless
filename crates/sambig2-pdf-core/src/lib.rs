@@ -23,7 +23,9 @@ pub mod arith_int;
 pub mod bitmap;
 pub mod cc;
 pub mod cluster;
+pub mod dcci;
 pub mod generic;
+pub mod grayscale;
 pub mod mq;
 pub mod pdf;
 pub mod refinement;
@@ -42,7 +44,14 @@ pub use cc::{
     remove_small_components,
 };
 pub use cluster::{ClusterConfig, ClusteredDocument};
+pub use dcci::{
+    DcciError, DcciParams, upscale_dcci_2x, upscale_dcci_2x_into, upscale_dcci_2x_with_params,
+};
 pub use generic::{GenericRegionParams, GenericTemplate};
+pub use grayscale::{
+    GrayscaleError, GrayscaleMode, GrayscaleOptions, rgb_to_grayscale, rgb_to_grayscale_into,
+    rgba_to_grayscale, rgba_to_grayscale_into,
+};
 #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
 pub use pdf::write_atomic;
 pub use pdf::{
@@ -1262,7 +1271,12 @@ mod tests {
         assert_send_sync::<BitmapError>();
         assert_send_sync::<super::ConnectedComponentsConfig>();
         assert_send_sync::<super::ConnectedComponentsError>();
+        assert_send_sync::<super::DcciError>();
+        assert_send_sync::<super::DcciParams>();
         assert_send_sync::<EncoderConfig>();
+        assert_send_sync::<super::GrayscaleError>();
+        assert_send_sync::<super::GrayscaleMode>();
+        assert_send_sync::<super::GrayscaleOptions>();
         assert_send_sync::<super::PdfJbig2Streams>();
     }
 }

@@ -15,7 +15,7 @@ const workerScope = self as unknown as {
 };
 
 let wasmReady: Promise<unknown> | null = null;
-let cachedPreview: { itemId: string; luma: Uint8Array; width: number; height: number } | null = null;
+let cachedPreview: { itemId: string; rgba: Uint8Array; width: number; height: number } | null = null;
 
 const IS_LITTLE_ENDIAN = new Uint8Array(new Uint32Array([0x04030201]).buffer)[0] === 0x01;
 // ImageData bytes are [R, G, B, A]; pack matching 32-bit values per host endianness.
@@ -122,7 +122,7 @@ async function handleEncodePages(req: WorkerEncodeRequest): Promise<void> {
         filename: page.filename,
       });
 
-      const { luma, width, height } = await decodeImageToPixels(page.blob);
+      const { rgba, width, height } = await decodeImageToPixels(page.blob);
 
       postMessageTyped({
         type: 'PROGRESS',
@@ -133,7 +133,7 @@ async function handleEncodePages(req: WorkerEncodeRequest): Promise<void> {
         filename: page.filename,
       });
 
-      session.add_page(luma, width, height);
+      session.add_page(rgba, width, height);
     }
 
     const pageCount = session.page_count;
@@ -207,14 +207,14 @@ async function handlePreviewPage(req: WorkerPreviewRequest): Promise<void> {
       const decoded = await decodeImageToPixels(req.blob);
       cachedPreview = {
         itemId: req.itemId,
-        luma: decoded.luma,
+        rgba: decoded.rgba,
         width: decoded.width,
         height: decoded.height,
       };
     }
 
     preview = preview_binarize(
-      cachedPreview.luma,
+      cachedPreview.rgba,
       cachedPreview.width,
       cachedPreview.height,
       req.optionsJson,

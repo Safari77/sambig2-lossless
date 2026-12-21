@@ -94,6 +94,13 @@ Output format is inferred from the `--output` extension (`.jb2`, `.jbig2`, or `.
 | `--mode <MODE>` | `auto` | Encoding strategy: `auto`, `symbol-text`, or `generic`. |
 | `--residual <STRATEGY>` | `auto` | Residual closure strategy: `auto`, `generic`, or `refinement`. |
 | `--binarize <MODE>` | `auto` | Binarization mode: `auto` (bit-exact passthrough for 2-color inputs, Wolf-Jolion otherwise), `wolf-jolion`, or `threshold`. |
+| `--grayscale <MODE>` | `bt709` | Color-to-grayscale strategy applied prior to upscaling and binarization: `bt709`, `bt601`, `min-channel`, `max-channel`, `red-channel`, `green-channel`, `blue-channel`, or `auto-pca`. |
+| `--alpha-matte <0..=255>` | `255` | Background matte gray level used when compositing translucent RGBA inputs. |
+| `--invert` | `false` | Invert grayscale luminance (`255 - y`) for light-on-dark images before upscaling/binarization. |
+| `--dcci [<SPEC>]` | Disabled | Upscale grayscale 2x using DCCI prior to binarization (`default`, `<zoom>`, `<threshold>,<exponent>[,<zoom>]`, or `threshold=T,exponent=K,zoom=2`; only zoom ratio `2` is supported; automatically scales Wolf-Jolion window size, e.g. `15` → `31`). |
+| `--dcci-threshold <T>` | `1.15` | Override DCCI edge-dominance ratio threshold (`>= 1.0`; requires `--dcci`). |
+| `--dcci-exponent <K>` | `5` | Override DCCI gradient weighting exponent (requires `--dcci`). |
+| `--dcci-zoom <RATIO>` | `2` | Override DCCI zoom ratio (alias `--dcci-zoom-ratio`; currently only `2` is supported; requires `--dcci`). |
 | `--wolf-jolion <SPEC>` | `default` (`15,0.5`) | Wolf-Jolion parameters as `default` or `window_size,k`. |
 | `--threshold <0..=255>` | `128` | Global luminance threshold used with `--binarize threshold`. |
 | `--cc [<AREA>]` | Disabled | Remove 4-connected foreground components smaller than `AREA` pixels after binarization (`default` = `10`, or a non-negative integer). |
@@ -205,6 +212,8 @@ Input Image(s)
 | `src/cluster.rs` | Exact `FxHashMap` deduplication, near-match alignment/XOR clustering, and weighted medoid selection. |
 | `src/residual.rs` | Mathematical losslessness closure layer selecting optimal Type 38 (`OR`/`XOR`) or Type 42 (`REPLACE`) residuals. |
 | `src/pdf.rs` | Pure-Rust PDF/A-2b writer (`pdf-writer` + `xmp-writer`), `PdfMetadata`, `PdfTimestamp`, and atomic file output. |
+| `src/grayscale.rs` | Color-to-grayscale conversion (`BT.709`, `BT.601`, channel projections, `AutoPca`) with division-free alpha compositing. |
+| `src/dcci.rs` | Dependency-free 2x Directional Cubic Convolution Interpolation (DCCI) grayscale upscaler for native and WebAssembly pipelines. |
 | `src/wolf_jolion.rs` | $O(W \cdot H)$ integral-image Wolf-Jolion adaptive binarization, fixed thresholding, and exact-binary detection. |
 | `src/main.rs` | `sambig2-lossless` CLI front end (`cli` feature). |
 

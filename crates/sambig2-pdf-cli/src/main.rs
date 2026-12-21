@@ -17,11 +17,13 @@ use std::{
 
 use clap::{ArgAction, Parser, ValueEnum};
 use sambig2_pdf_core::{
-    BitImage, ConnectedComponentsConfig, EncoderConfig, EncodingMode, GenericTemplate, PdfMetadata,
-    PdfTimestamp, ReferenceCorner, RefinementTemplate, ResidualStrategy, StripSize,
-    WolfJolionConfig, encode_pdf_document_with_metadata, encode_standalone,
-    encode_standalone_multipage, fixed_threshold_binarize, remove_small_components,
-    try_convert_already_binary_luma, wolf_jolion_binarize, write_atomic,
+    BitImage, ConnectedComponentsConfig, DcciError, DcciParams, EncoderConfig, EncodingMode,
+    GenericTemplate, GrayscaleError, GrayscaleMode, GrayscaleOptions, PdfMetadata, PdfTimestamp,
+    ReferenceCorner, RefinementTemplate, ResidualStrategy, StripSize, WolfJolionConfig,
+    encode_pdf_document_with_metadata, encode_standalone, encode_standalone_multipage,
+    fixed_threshold_binarize, remove_small_components, rgb_to_grayscale, rgba_to_grayscale,
+    try_convert_already_binary_luma, upscale_dcci_2x_with_params, wolf_jolion_binarize,
+    write_atomic,
 };
 use tracing::{debug, error, info};
 use tracing_subscriber::EnvFilter;
@@ -68,12 +70,51 @@ enum CliResidualStrategy {
     Refinement,
 }
 
+/// CLI mirror of [`GrayscaleMode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliGrayscaleMode {
+    /// ITU-R BT.709 perceptual luma matching sRGB primaries.
+    Bt709,
+    /// ITU-R BT.601 luma matching legacy JPEG YCbCr.
+    Bt601,
+    /// `min(R, G, B)` — boosts contrast of colored inks on white paper.
+    MinChannel,
+    /// `max(R, G, B)` — drops out colored highlighters/stamps over black ink.
+    MaxChannel,
+    /// Red channel only — drops out red form lines/stamps.
+    RedChannel,
+    /// Green channel only — fast luma approximation with low Bayer-sensor noise.
+    GreenChannel,
+    /// Blue channel only — drops out blue ruled lines.
+    BlueChannel,
+    /// Projects RGB onto its 1st principal component and maps background toward white.
+    AutoPca,
+}
+
+impl From<CliGrayscaleMode> for GrayscaleMode {
+    fn from(mode: CliGrayscaleMode) -> Self {
+        match mode {
+            CliGrayscaleMode::Bt709 => Self::Bt709,
+            CliGrayscaleMode::Bt601 => Self::Bt601,
+            CliGrayscaleMode::MinChannel => Self::MinChannel,
+            CliGrayscaleMode::MaxChannel => Self::MaxChannel,
+            CliGrayscaleMode::RedChannel => Self::RedChannel,
+            CliGrayscaleMode::GreenChannel => Self::GreenChannel,
+            CliGrayscaleMode::BlueChannel => Self::BlueChannel,
+            CliGrayscaleMode::AutoPca => Self::AutoPca,
+        }
+    }
+}
+
 /// CLI error type.
 #[derive(Debug)]
 enum CliError {
     Message(String),
     Io { path: PathBuf, source: std::io::Error },
     Image { path: PathBuf, source: image::ImageError },
+    Grayscale { path: PathBuf, source: GrayscaleError },
+    DcciConfig(DcciError),
+    Dcci { path: PathBuf, source: DcciError },
     WolfJolion { path: PathBuf, source: sambig2_pdf_core::WolfJolionError },
 }
 
@@ -84,6 +125,13 @@ impl fmt::Display for CliError {
             Self::Io { path, source } => write!(f, "i/o error for '{}': {source}", path.display()),
             Self::Image { path, source } => {
                 write!(f, "failed to decode image '{}': {source}", path.display())
+            }
+            Self::Grayscale { path, source } => {
+                write!(f, "failed to convert '{}' to grayscale: {source}", path.display())
+            }
+            Self::DcciConfig(source) => write!(f, "invalid --dcci configuration: {source}"),
+            Self::Dcci { path, source } => {
+                write!(f, "failed to upscale '{}' with DCCI: {source}", path.display())
             }
             Self::WolfJolion { path, source } => {
                 write!(f, "failed to binarize '{}': {source}", path.display())
@@ -98,6 +146,9 @@ impl Error for CliError {
             Self::Message(_) => None,
             Self::Io { source, .. } => Some(source),
             Self::Image { source, .. } => Some(source),
+            Self::Grayscale { source, .. } => Some(source),
+            Self::DcciConfig(source) => Some(source),
+            Self::Dcci { source, .. } => Some(source),
             Self::WolfJolion { source, .. } => Some(source),
         }
     }
@@ -130,6 +181,42 @@ struct Cli {
     /// Source image binarization mode.
     #[arg(long, value_enum, default_value_t = BinarizeMode::Auto)]
     binarize: BinarizeMode,
+
+    /// Color-to-grayscale conversion strategy applied before upscaling and binarization.
+    #[arg(long, value_enum, default_value_t = CliGrayscaleMode::Bt709)]
+    grayscale: CliGrayscaleMode,
+
+    /// Background matte gray level (`0..=255`) used when compositing translucent RGBA images.
+    #[arg(long, default_value_t = 255)]
+    alpha_matte: u8,
+
+    /// Invert grayscale luminance (`255 - y`) for light-on-dark images before upscaling/binarization.
+    #[arg(long)]
+    invert: bool,
+
+    /// Upscale grayscale 2x using DCCI prior to binarization (`default`, `<zoom>`,
+    /// `<threshold>,<exponent>[,<zoom>]`, or `threshold=T,exponent=K,zoom=2`;
+    /// only zoom ratio `2` is supported).
+    #[arg(long, num_args = 0..=1, default_missing_value = "default", value_name = "SPEC")]
+    dcci: Option<DcciParams>,
+
+    /// Override DCCI edge-dominance ratio threshold `T` (`>= 1.0`, default `1.15`).
+    #[arg(long, requires = "dcci", value_parser = parse_dcci_threshold, value_name = "THRESHOLD")]
+    dcci_threshold: Option<f32>,
+
+    /// Override DCCI gradient weighting exponent `k` (default `5`).
+    #[arg(long, requires = "dcci", value_name = "EXPONENT")]
+    dcci_exponent: Option<u32>,
+
+    /// Override DCCI upscaling zoom ratio (currently only `2` is supported).
+    #[arg(
+        long,
+        visible_alias = "dcci-zoom-ratio",
+        requires = "dcci",
+        value_parser = parse_dcci_zoom,
+        value_name = "RATIO"
+    )]
+    dcci_zoom: Option<u32>,
 
     /// Wolf-Jolion parameters: `default` or `window_size,k` (e.g. `15,0.5`).
     #[arg(long, default_value = "default")]
@@ -201,6 +288,38 @@ struct Cli {
     verbose: u8,
 }
 
+fn parse_dcci_threshold(s: &str) -> Result<f32, String> {
+    let val = s
+        .trim()
+        .parse::<f32>()
+        .map_err(|_| format!("invalid dcci threshold '{s}': expected a finite float >= 1.0"))?;
+    if !val.is_finite() || val < 1.0 {
+        return Err(DcciError::InvalidThreshold.to_string());
+    }
+    Ok(val)
+}
+
+fn parse_dcci_zoom(s: &str) -> Result<u32, String> {
+    let zoom = s
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("invalid dcci zoom ratio '{s}': only zoom ratio 2 is supported"))?;
+    if zoom != DcciParams::SUPPORTED_ZOOM_RATIO {
+        return Err(DcciError::UnsupportedZoomRatio(zoom).to_string());
+    }
+    Ok(zoom)
+}
+
+fn resolve_dcci_params(cli: &Cli) -> Result<Option<DcciParams>, CliError> {
+    let Some(base) = cli.dcci else {
+        return Ok(None);
+    };
+    let threshold = cli.dcci_threshold.unwrap_or(base.threshold);
+    let exponent = cli.dcci_exponent.unwrap_or(base.exponent);
+    let zoom_ratio = cli.dcci_zoom.unwrap_or(base.zoom_ratio);
+    DcciParams::new(threshold, exponent, zoom_ratio).map(Some).map_err(CliError::DcciConfig)
+}
+
 fn parse_strip_size(s: &str) -> Result<StripSize, String> {
     match s.trim() {
         "1" => Ok(StripSize::One),
@@ -247,8 +366,42 @@ fn resolve_format(cli: &Cli) -> Result<OutputFormat, CliError> {
     }
 }
 
+fn convert_dynamic_image_to_grayscale(
+    dyn_img: image::DynamicImage,
+    path: &Path,
+    gray_options: GrayscaleOptions,
+) -> Result<(Vec<u8>, u32, u32), CliError> {
+    match dyn_img {
+        image::DynamicImage::ImageLuma8(gray) if gray_options.mode != GrayscaleMode::AutoPca => {
+            let (width, height) = gray.dimensions();
+            let mut luma = gray.into_raw();
+            if gray_options.invert {
+                for px in &mut luma {
+                    *px ^= 0xFF;
+                }
+            }
+            Ok((luma, width, height))
+        }
+        image::DynamicImage::ImageRgb8(rgb) => {
+            let (width, height) = rgb.dimensions();
+            let luma = rgb_to_grayscale(rgb.as_raw(), gray_options)
+                .map_err(|source| CliError::Grayscale { path: path.to_path_buf(), source })?;
+            Ok((luma, width, height))
+        }
+        other => {
+            let rgba = other.into_rgba8();
+            let (width, height) = rgba.dimensions();
+            let luma = rgba_to_grayscale(rgba.as_raw(), gray_options)
+                .map_err(|source| CliError::Grayscale { path: path.to_path_buf(), source })?;
+            Ok((luma, width, height))
+        }
+    }
+}
+
 fn load_and_binarize(
     path: &Path,
+    gray_options: GrayscaleOptions,
+    dcci_params: Option<DcciParams>,
     binarize_mode: BinarizeMode,
     wj_config: &WolfJolionConfig,
     threshold: u8,
@@ -257,39 +410,75 @@ fn load_and_binarize(
     let dyn_img =
         image::open(path).map_err(|source| CliError::Image { path: path.to_path_buf(), source })?;
     let color = dyn_img.color();
-    let luma = dyn_img.into_luma8();
-    let (width, height) = luma.dimensions();
-    let raw_luma = luma.as_raw();
+    let (mut raw_luma, mut width, mut height) =
+        convert_dynamic_image_to_grayscale(dyn_img, path, gray_options)?;
 
     debug!(
         path = %path.display(),
         width,
         height,
         color_type = ?color,
+        grayscale_mode = %gray_options.mode,
+        alpha_matte = gray_options.alpha_matte,
+        invert = gray_options.invert,
         load_ms = t0.elapsed().as_secs_f64() * 1000.0,
-        "loaded source image"
+        "loaded and converted source image to grayscale"
     );
+
+    let effective_wj = if let Some(dcci) = dcci_params {
+        let t_dcci = Instant::now();
+        let up_w = width.checked_mul(dcci.zoom_ratio).ok_or_else(|| CliError::Dcci {
+            path: path.to_path_buf(),
+            source: DcciError::DimensionOverflow { width: width as usize, height: height as usize },
+        })?;
+        let up_h = height.checked_mul(dcci.zoom_ratio).ok_or_else(|| CliError::Dcci {
+            path: path.to_path_buf(),
+            source: DcciError::DimensionOverflow { width: width as usize, height: height as usize },
+        })?;
+        raw_luma = upscale_dcci_2x_with_params(&raw_luma, width as usize, height as usize, dcci)
+            .map_err(|source| CliError::Dcci { path: path.to_path_buf(), source })?;
+        width = up_w;
+        height = up_h;
+
+        let scaled_win = dcci.scaled_wolf_window_size(wj_config.window_size);
+        let scaled_wj = WolfJolionConfig::new(scaled_win, wj_config.k)
+            .map_err(|source| CliError::WolfJolion { path: path.to_path_buf(), source })?;
+        debug!(
+            path = %path.display(),
+            upscaled_width = width,
+            upscaled_height = height,
+            threshold = dcci.threshold,
+            exponent = dcci.exponent,
+            zoom_ratio = dcci.zoom_ratio,
+            scaled_wolf_window = scaled_wj.window_size,
+            dcci_ms = format_args!("{:.2}", t_dcci.elapsed().as_secs_f64() * 1000.0),
+            "upscaled grayscale image with DCCI"
+        );
+        scaled_wj
+    } else {
+        *wj_config
+    };
 
     let t_bin = Instant::now();
     let (bit_img, method) = match binarize_mode {
         BinarizeMode::Auto => {
-            if let Some(exact) = try_convert_already_binary_luma(raw_luma, width, height)
+            if let Some(exact) = try_convert_already_binary_luma(&raw_luma, width, height)
                 .map_err(|source| CliError::WolfJolion { path: path.to_path_buf(), source })?
             {
                 (exact, "exact_binary")
             } else {
-                let bw = wolf_jolion_binarize(raw_luma, width, height, wj_config)
+                let bw = wolf_jolion_binarize(&raw_luma, width, height, &effective_wj)
                     .map_err(|source| CliError::WolfJolion { path: path.to_path_buf(), source })?;
                 (bw, "wolf_jolion_auto")
             }
         }
         BinarizeMode::WolfJolion => {
-            let bw = wolf_jolion_binarize(raw_luma, width, height, wj_config)
+            let bw = wolf_jolion_binarize(&raw_luma, width, height, &effective_wj)
                 .map_err(|source| CliError::WolfJolion { path: path.to_path_buf(), source })?;
             (bw, "wolf_jolion")
         }
         BinarizeMode::Threshold => {
-            let bw = fixed_threshold_binarize(raw_luma, width, height, threshold)
+            let bw = fixed_threshold_binarize(&raw_luma, width, height, threshold)
                 .map_err(|source| CliError::WolfJolion { path: path.to_path_buf(), source })?;
             (bw, "fixed_threshold")
         }
@@ -301,8 +490,8 @@ fn load_and_binarize(
     debug!(
         path = %path.display(),
         method,
-        window_size = wj_config.window_size,
-        k = wj_config.k,
+        window_size = effective_wj.window_size,
+        k = effective_wj.k,
         fg_pixels = fg_px,
         density_pct = format_args!("{density_pct:.2}"),
         binarize_ms = t_bin.elapsed().as_secs_f64() * 1000.0,
@@ -369,13 +558,32 @@ fn build_pdf_metadata(cli: &Cli) -> PdfMetadata {
 
 fn run(cli: &Cli) -> Result<(), CliError> {
     let format = resolve_format(cli)?;
+    let dcci_params = resolve_dcci_params(cli)?;
+    let gray_options = GrayscaleOptions::new()
+        .with_mode(cli.grayscale.into())
+        .with_alpha_matte(cli.alpha_matte)
+        .with_invert(cli.invert);
     let config = build_encoder_config(cli);
-    debug!(?format, ?config, inputs = cli.inputs.len(), "starting jbig2 encoding");
+    debug!(
+        ?format,
+        ?config,
+        ?gray_options,
+        ?dcci_params,
+        inputs = cli.inputs.len(),
+        "starting jbig2 encoding"
+    );
 
     let mut pages = Vec::with_capacity(cli.inputs.len());
     let mut raw_bytes = 0usize;
     for path in &cli.inputs {
-        let mut img = load_and_binarize(path, cli.binarize, &cli.wolf_jolion, cli.threshold)?;
+        let mut img = load_and_binarize(
+            path,
+            gray_options,
+            dcci_params,
+            cli.binarize,
+            &cli.wolf_jolion,
+            cli.threshold,
+        )?;
         if let Some(cc_config) = &cli.cc {
             let t_cc = Instant::now();
             let removed_pixels = remove_small_components(&mut img, cc_config);
@@ -444,9 +652,9 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use clap::Parser;
-    use sambig2_pdf_core::ConnectedComponentsConfig;
+    use sambig2_pdf_core::{ConnectedComponentsConfig, DcciParams, GrayscaleMode};
 
-    use super::Cli;
+    use super::{Cli, resolve_dcci_params};
 
     #[test]
     fn cli_parses_cc_flag_variants() -> Result<(), clap::Error> {
@@ -486,6 +694,162 @@ mod tests {
             Cli::try_parse_from(["sambig2-lossless", "in.png", "-o", "out.jb2", "--cc=-5"])
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn cli_parses_dcci_and_grayscale_flag_variants() -> Result<(), Box<dyn std::error::Error>> {
+        let none = Cli::try_parse_from(["sambig2-lossless", "in.png", "-o", "out.pdf"])?;
+        assert_eq!(resolve_dcci_params(&none)?, None);
+        assert_eq!(GrayscaleMode::from(none.grayscale), GrayscaleMode::Bt709);
+        assert_eq!(none.alpha_matte, 255);
+        assert!(!none.invert);
+
+        let bare = Cli::try_parse_from(["sambig2-lossless", "in.png", "-o", "out.pdf", "--dcci"])?;
+        assert_eq!(resolve_dcci_params(&bare)?, Some(DcciParams::default()));
+
+        let kv = Cli::try_parse_from([
+            "sambig2-lossless",
+            "in.png",
+            "-o",
+            "out.pdf",
+            "--dcci=threshold=1.3,exponent=3,zoom=2",
+            "--grayscale",
+            "auto-pca",
+            "--alpha-matte",
+            "0",
+            "--invert",
+        ])?;
+        assert_eq!(
+            resolve_dcci_params(&kv)?,
+            Some(DcciParams { threshold: 1.3, exponent: 3, zoom_ratio: 2 })
+        );
+        assert_eq!(GrayscaleMode::from(kv.grayscale), GrayscaleMode::AutoPca);
+        assert_eq!(kv.alpha_matte, 0);
+        assert!(kv.invert);
+
+        let positional = Cli::try_parse_from([
+            "sambig2-lossless",
+            "in.png",
+            "-o",
+            "out.pdf",
+            "--dcci",
+            "1.25,4,2",
+        ])?;
+        assert_eq!(
+            resolve_dcci_params(&positional)?,
+            Some(DcciParams { threshold: 1.25, exponent: 4, zoom_ratio: 2 })
+        );
+
+        let overrides = Cli::try_parse_from([
+            "sambig2-lossless",
+            "in.png",
+            "-o",
+            "out.pdf",
+            "--dcci",
+            "--dcci-threshold",
+            "1.35",
+            "--dcci-exponent",
+            "3",
+            "--dcci-zoom-ratio",
+            "2",
+        ])?;
+        assert_eq!(
+            resolve_dcci_params(&overrides)?,
+            Some(DcciParams { threshold: 1.35, exponent: 3, zoom_ratio: 2 })
+        );
+
+        // Unsupported zoom ratios and invalid thresholds must error.
+        for bad_args in [
+            vec!["sambig2-lossless", "in.png", "-o", "out.pdf", "--dcci", "3"],
+            vec!["sambig2-lossless", "in.png", "-o", "out.pdf", "--dcci", "1"],
+            vec!["sambig2-lossless", "in.png", "-o", "out.pdf", "--dcci", "1.15,5,4"],
+            vec!["sambig2-lossless", "in.png", "-o", "out.pdf", "--dcci=zoom=3"],
+            vec!["sambig2-lossless", "in.png", "-o", "out.pdf", "--dcci", "--dcci-zoom", "4"],
+            vec!["sambig2-lossless", "in.png", "-o", "out.pdf", "--dcci", "--dcci-zoom-ratio", "1"],
+            vec!["sambig2-lossless", "in.png", "-o", "out.pdf", "--dcci=threshold=0.9"],
+            vec![
+                "sambig2-lossless",
+                "in.png",
+                "-o",
+                "out.pdf",
+                "--dcci",
+                "--dcci-threshold",
+                "0.5",
+            ],
+            vec!["sambig2-lossless", "in.png", "-o", "out.pdf", "--dcci-threshold", "1.25"],
+        ] {
+            assert!(Cli::try_parse_from(&bad_args).is_err(), "expected error for {bad_args:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cli_load_and_binarize_converts_color_before_2x_dcci()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use sambig2_pdf_core::{GrayscaleOptions, WolfJolionConfig};
+
+        let (w, h) = (16u32, 16u32);
+
+        // 1. Transparent PNG composites onto white matte (not black) before 2x DCCI.
+        let mut trans = image::RgbaImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let px = if (4..12).contains(&y) && (6..10).contains(&x) {
+                    image::Rgba([0, 0, 0, 255])
+                } else {
+                    image::Rgba([0, 0, 0, 0])
+                };
+                trans.put_pixel(x, y, px);
+            }
+        }
+        let trans_path =
+            std::env::temp_dir().join(format!("sambig2_cli_trans_{}.png", std::process::id()));
+        trans.save(&trans_path)?;
+        let trans_res = super::load_and_binarize(
+            &trans_path,
+            GrayscaleOptions::default(),
+            Some(DcciParams::default()),
+            super::BinarizeMode::WolfJolion,
+            &WolfJolionConfig::default(),
+            128,
+        );
+        let _ = std::fs::remove_file(&trans_path);
+        let trans_img = trans_res?;
+        assert_eq!(trans_img.width(), w * 2);
+        assert_eq!(trans_img.height(), h * 2);
+        assert_eq!(trans_img.pixel(0, 0), 0, "transparent corner must composite to white");
+        assert_eq!(trans_img.pixel(16, 16), 1, "upscaled stroke center must binarize to black");
+
+        // 2. Isoluminant red-on-teal color image converted via AutoPCA prior to 2x DCCI.
+        let mut color = image::RgbaImage::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let px = if (4..12).contains(&y) && (6..10).contains(&x) {
+                    image::Rgba([228, 114, 15, 255])
+                } else {
+                    image::Rgba([60, 150, 140, 255])
+                };
+                color.put_pixel(x, y, px);
+            }
+        }
+        let color_path =
+            std::env::temp_dir().join(format!("sambig2_cli_pca_{}.png", std::process::id()));
+        color.save(&color_path)?;
+        let color_res = super::load_and_binarize(
+            &color_path,
+            GrayscaleOptions::new().with_mode(GrayscaleMode::AutoPca),
+            Some(DcciParams::new(1.25, 3, 2)?),
+            super::BinarizeMode::WolfJolion,
+            &WolfJolionConfig::default(),
+            128,
+        );
+        let _ = std::fs::remove_file(&color_path);
+        let color_img = color_res?;
+        assert_eq!(color_img.width(), w * 2);
+        assert_eq!(color_img.height(), h * 2);
+        assert_eq!(color_img.pixel(0, 0), 0, "majority teal background must map to white");
+        assert_eq!(color_img.pixel(16, 16), 1, "upscaled red stroke center must map to black");
         Ok(())
     }
 }
