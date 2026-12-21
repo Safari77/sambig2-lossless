@@ -2,6 +2,10 @@
 
 set -euo pipefail
 
+# --- Version synchronization guard ---
+./scripts/sync-version.mjs --check
+EXPECTED_VERSION="$(./scripts/sync-version.mjs --print)"
+
 # --- Rust & Wasm verification ---
 cargo fmt --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
@@ -47,12 +51,15 @@ node -e '
   const fs = require("node:fs");
   const path = require("node:path");
 
+  const expectedVersion = process.argv[1];
   const chromeDir = path.resolve("extension/.output/chrome-mv3");
   const firefoxDir = path.resolve("extension/.output/firefox-mv3");
 
   const chromeManifest = JSON.parse(fs.readFileSync(path.join(chromeDir, "manifest.json"), "utf8"));
   const firefoxManifest = JSON.parse(fs.readFileSync(path.join(firefoxDir, "manifest.json"), "utf8"));
 
+  assert.equal(chromeManifest.version, expectedVersion, "Chrome manifest version mismatch");
+  assert.equal(firefoxManifest.version, expectedVersion, "Firefox manifest version mismatch");
   assert.equal(chromeManifest.manifest_version, 3);
   assert.equal(firefoxManifest.manifest_version, 3);
   assert.match(chromeManifest.content_security_policy?.extension_pages ?? "", /\x27wasm-unsafe-eval\x27/);
@@ -130,7 +137,7 @@ node -e '
     }
   }
   console.log("[release] MV3 Chrome & Firefox manifests and static Wasm/worker bundles verified");
-'
+' "$EXPECTED_VERSION"
 
 # --- Workspace hygiene ---
 shopt -s nullglob

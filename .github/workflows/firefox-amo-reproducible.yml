@@ -1,0 +1,215 @@
+name: Firefox AMO Reproducible Build (ARM64)
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+      - '*-v*'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'Cargo.toml'
+      - '.cargo/config.toml'
+      - 'crates/sambig2-pdf-core/**'
+      - 'crates/sambig2-pdf-wasm/**'
+      - 'extension/**'
+      - 'scripts/sync-version.mjs'
+      - 'scripts/build-firefox-amo.sh'
+      - 'scripts/package-amo-source.sh'
+      - 'scripts/package-firefox-zip.py'
+      - 'AMO_BUILD.md'
+      - '.github/workflows/firefox-amo-reproducible.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firefox-amo-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Pinned toolchain versions matching scripts/build-firefox-amo.sh and AMO_BUILD.md.
+  RUST_VERSION: '1.100.1'
+  WASM_PACK_VERSION: '0.15.1'
+  NODE_VERSION: '22.23.4'
+  PNPM_VERSION: '12.29.0'
+  TZ: 'UTC'
+  LC_ALL: 'C.UTF-8'
+  LANG: 'C.UTF-8'
+
+jobs:
+  build-firefox-amo:
+    name: Build & Verify Reproducible Firefox Extension (Ubuntu 24.04 ARM64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Verify host architecture and version sync
+        run: |
+          uname -a
+          test "$(uname -m)" = "aarch64"
+          node scripts/sync-version.mjs --check
+          VERSION="$(node scripts/sync-version.mjs --print)"
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          echo "VERSION=${VERSION}" >> "$GITHUB_ENV"
+          echo "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH}" >> "$GITHUB_ENV"
+          echo "ZIP_NAME=sambig2_lossless_jbig2_pdf_a-2b-${VERSION}.zip" >> "$GITHUB_ENV"
+
+      - name: Install pinned Rust toolchain (${{ env.RUST_VERSION }} + wasm32-unknown-unknown)
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --default-toolchain "${RUST_VERSION}" --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install "${RUST_VERSION}" \
+            --profile minimal \
+            --target wasm32-unknown-unknown \
+            --no-self-update
+          rustup default "${RUST_VERSION}"
+          rustc --version
+          cargo --version
+
+      - name: Install pinned wasm-pack (${{ env.WASM_PACK_VERSION }}, aarch64-unknown-linux-musl)
+        run: |
+          mkdir -p "$HOME/.cargo/bin"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl -fsSL \
+            "https://github.com/wasm-bindgen/wasm-pack/releases/download/v${WASM_PACK_VERSION}/wasm-pack-v${WASM_PACK_VERSION}-aarch64-unknown-linux-musl.tar.gz" \
+            | tar -xz -C "$tmp_dir"
+          install -m 0755 \
+            "${tmp_dir}/wasm-pack-v${WASM_PACK_VERSION}-aarch64-unknown-linux-musl/wasm-pack" \
+            "$HOME/.cargo/bin/wasm-pack"
+          "$HOME/.cargo/bin/wasm-pack" --version
+
+      - name: Setup pinned Node.js (${{ env.NODE_VERSION }}) and pnpm (${{ env.PNPM_VERSION }})
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Install pinned pnpm (${{ env.PNPM_VERSION }})
+        run: |
+          npm install -g "pnpm@${PNPM_VERSION}"
+          node --version
+          pnpm --version
+
+      - name: Ensure Cargo.lock exists for locked reproducible builds
+        run: |
+          if [ ! -f Cargo.lock ]; then
+            RUSTUP_TOOLCHAIN="${RUST_VERSION}" cargo generate-lockfile
+          fi
+
+      - name: Build #1 — Primary Firefox AMO build
+        env:
+          STRICT_TOOLCHAINS: '1'
+        run: |
+          ./scripts/build-firefox-amo.sh
+
+      - name: Run web-ext lint (warnings as errors)
+        run: |
+          pnpm --dir /tmp dlx web-ext lint \
+            --source-dir="$GITHUB_WORKSPACE/extension/.output/firefox-mv3" \
+            --warnings-as-errors
+          pnpm --dir /tmp dlx web-ext lint \
+            --source-dir="$GITHUB_WORKSPACE/extension/.output/artifacts/${ZIP_NAME}" \
+            --warnings-as-errors
+
+      - name: Package clean AMO source archive
+        run: |
+          ./scripts/package-amo-source.sh dist
+          cp "extension/.output/artifacts/${ZIP_NAME}" "dist/${ZIP_NAME}"
+
+      - name: Build #2 — Independent reproducibility check from AMO source archive
+        env:
+          STRICT_TOOLCHAINS: '1'
+        run: |
+          verify_dir="/tmp/amo-reviewer-verify"
+          rm -rf "$verify_dir"
+          mkdir -p "$verify_dir"
+          tar -xzf "dist/sambig2-lossless-${VERSION}-amo-source.tar.gz" -C "$verify_dir"
+
+          # Unset SOURCE_DATE_EPOCH to verify the source archive's bundled file is used.
+          (
+            cd "${verify_dir}/sambig2-lossless-${VERSION}"
+            unset SOURCE_DATE_EPOCH
+            ./scripts/build-firefox-amo.sh
+          )
+
+          built_1="$GITHUB_WORKSPACE/extension/.output/artifacts/${ZIP_NAME}"
+          built_2="${verify_dir}/sambig2-lossless-${VERSION}/extension/.output/artifacts/${ZIP_NAME}"
+
+          sha256sum "$built_1" "$built_2"
+          cmp "$built_1" "$built_2"
+
+          mkdir -p /tmp/amo-unzip-1 /tmp/amo-unzip-2
+          unzip -q "$built_1" -d /tmp/amo-unzip-1
+          unzip -q "$built_2" -d /tmp/amo-unzip-2
+          diff -ru /tmp/amo-unzip-1 /tmp/amo-unzip-2
+          echo "[repro-verify] PASS: Build #1 and Build #2 are 100% bit-for-bit identical"
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          (
+            cd dist
+            sha256sum "${ZIP_NAME}" "sambig2-lossless-${VERSION}-amo-source.tar.gz"
+          ) > dist/SHA256SUMS.txt
+          echo "" >> dist/SHA256SUMS.txt
+          echo "# Unpacked extension/.output/firefox-mv3/ files:" >> dist/SHA256SUMS.txt
+          (
+            cd extension/.output/firefox-mv3
+            find . -type f | LC_ALL=C sort | sed 's|^\./||' | xargs sha256sum
+          ) >> dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload AMO build and source artifacts
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: firefox-amo-reproducible-${{ env.VERSION }}-arm64
+          path: |
+            dist/${{ env.ZIP_NAME }}
+            dist/sambig2-lossless-${{ env.VERSION }}-amo-source.tar.gz
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Write build summary and AMO reviewer notes
+        run: |
+          zip_sha="$(sha256sum "dist/${ZIP_NAME}" | awk '{print $1}')"
+          src_sha="$(sha256sum "dist/sambig2-lossless-${VERSION}-amo-source.tar.gz" | awk '{print $1}')"
+          {
+            echo "## Firefox AMO Reproducible Build (${VERSION})"
+            echo ""
+            echo "- **Runner**: \`ubuntu-24.04-arm\` (\`$(uname -m)\`)"
+            echo "- **Toolchains**: Rust \`${RUST_VERSION}\` (\`wasm32-unknown-unknown\`), \`wasm-pack ${WASM_PACK_VERSION}\`, Node \`${NODE_VERSION}\`, \`pnpm ${PNPM_VERSION}\`"
+            echo "- **SOURCE_DATE_EPOCH**: \`${SOURCE_DATE_EPOCH}\`"
+            echo "- **Reproducibility check**: Build #1 (workspace) and Build #2 (clean unpacked AMO source archive in \`/tmp/amo-reviewer-verify\`) matched bit-for-bit."
+            echo ""
+            echo "### Artifacts"
+            echo ""
+            echo "| File | SHA-256 |"
+            echo "| --- | --- |"
+            echo "| \`${ZIP_NAME}\` | \`${zip_sha}\` |"
+            echo "| \`sambig2-lossless-${VERSION}-amo-source.tar.gz\` | \`${src_sha}\` |"
+            echo ""
+            echo "### Suggested AMO Notes to Reviewers"
+            echo ""
+            echo '```text'
+            echo "Build environment: Ubuntu 24.04.4 LTS (ARM64), 10 GB RAM."
+            echo "Pinned toolchains: Rust ${RUST_VERSION} (target wasm32-unknown-unknown), wasm-pack ${WASM_PACK_VERSION}, Node.js ${NODE_VERSION}, pnpm ${PNPM_VERSION}."
+            echo "See AMO_BUILD.md in the root of the source archive for copy-pasteable setup commands."
+            echo "Build command from the extracted source archive root:"
+            echo "  ./scripts/build-firefox-amo.sh"
+            echo "Output package:"
+            echo "  extension/.output/artifacts/${ZIP_NAME}"
+            echo "Expected SHA-256: ${zip_sha}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

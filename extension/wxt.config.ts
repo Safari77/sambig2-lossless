@@ -8,6 +8,15 @@ const CHROME_ICON_SIZES = [16, 32, 48, 128] as const;
 const CHROME_ICON_HALO_CSS =
   '.outer-halo { stroke: #ffffff !important; stroke-opacity: 0.35 !important; }\n';
 
+const PACKAGE_VERSION: string = (() => {
+  const pkgPath = new URL('./package.json', import.meta.url);
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: unknown };
+  if (typeof pkg.version !== 'string' || pkg.version.length === 0) {
+    throw new Error('extension/package.json must define a non-empty string "version"');
+  }
+  return pkg.version;
+})();
+
 export default defineConfig({
   manifest: ({ browser }) => {
     const isFirefox = browser === 'firefox';
@@ -17,7 +26,7 @@ export default defineConfig({
       short_name: 'sambig2',
       description:
         'Convert web and local images into archival lossless JBIG2 PDF/A-2b documents locally in WebAssembly.',
-      version: '0.1.0',
+      version: PACKAGE_VERSION,
       icons: isFirefox
         ? {
             16: 'icons/icon.svg',
