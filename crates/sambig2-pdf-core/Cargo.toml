@@ -13,6 +13,7 @@ repository.workspace = true
 default = []
 fs = []
 tracing = ["dep:tracing"]
+webp = ["dep:image-webp"]
 
 [[bench]]
 name = "encoding_bench"
@@ -22,6 +23,7 @@ harness = false
 pdf-writer = "0.16"
 xmp-writer = "0.3"
 tracing = { version = "0.1", optional = true }
+image-webp = { version = "0.2", optional = true }
 
 [dev-dependencies]
 criterion = { version = "0.8", features = ["html_reports"] }

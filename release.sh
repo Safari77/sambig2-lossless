@@ -9,7 +9,7 @@ cargo check -p sambig2-pdf-core --no-default-features
 cargo check -p sambig2-pdf-core --target wasm32-unknown-unknown --no-default-features
 
 wasm_tree="$(cargo tree -p sambig2-pdf-wasm --target wasm32-unknown-unknown)"
-if printf '%s\n' "$wasm_tree" | grep -Eq '── (image|png|jpeg-decoder|zune-jpeg|image-webp|tiff|gif) v'; then
+if printf '%s\n' "$wasm_tree" | grep -Eq '── (image|png|jpeg-decoder|zune-jpeg|tiff|gif) v'; then
   echo "error: forbidden image decoder crate found in sambig2-pdf-wasm dependency tree" >&2
   printf '%s\n' "$wasm_tree" >&2
   exit 1

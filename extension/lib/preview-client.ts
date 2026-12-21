@@ -17,6 +17,7 @@ export interface PreviewRenderResult {
   totalPixels: number;
   usedExactBinary: boolean;
   despeckledPixels: number;
+  detectedGrayscaleMode: string | null;
   elapsedMs: number;
 }
 
@@ -162,6 +163,7 @@ export class PreviewClient {
             totalPixels: msg.width * msg.height,
             usedExactBinary: msg.usedExactBinary,
             despeckledPixels: msg.despeckledPixels,
+            detectedGrayscaleMode: msg.detectedGrayscaleMode,
             elapsedMs: msg.elapsedMs,
           });
         }

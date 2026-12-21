@@ -7,8 +7,13 @@ import {
   reorderQueue,
   type NewQueueInput,
 } from '../../lib/db';
-import { encodeBlobsToPdf } from '../../lib/encode-client';
-import { buildMultiPdfFilename, buildSinglePdfFilename, formatBytes } from '../../lib/filename';
+import { encodeBlobsToPdf, encodeBlobsToWebp } from '../../lib/encode-client';
+import {
+  buildMultiPdfFilename,
+  buildSinglePdfFilename,
+  deduplicateWebpFilenames,
+  formatBytes,
+} from '../../lib/filename';
 import { PreviewClient } from '../../lib/preview-client';
 import { loadSettings, sanitizeSettings, saveSettings } from '../../lib/settings';
 import type {
@@ -19,6 +24,7 @@ import type {
   GrayscaleMode,
   QueueItem,
   ResidualStrategy,
+  WebpMode,
   WorkerProgressMessage,
 } from '../../lib/types';
 import { DEFAULT_ENCODER_SETTINGS } from '../../lib/types';
@@ -41,8 +47,11 @@ const clearBtn = mustEl<HTMLButtonElement>('clear-btn');
 const emptyState = mustEl<HTMLDivElement>('empty-state');
 const queueList = mustEl<HTMLUListElement>('queue-list');
 const buildBtn = mustEl<HTMLButtonElement>('build-btn');
+const optWebpMode = mustEl<HTMLSelectElement>('opt-webp-mode');
+const buildWebpBtn = mustEl<HTMLButtonElement>('build-webp-btn');
 
 const optGrayscaleMode = mustEl<HTMLSelectElement>('opt-grayscale-mode');
+const grayscaleAutoDetected = mustEl<HTMLParagraphElement>('grayscale-auto-detected');
 const optAlphaMatte = mustEl<HTMLInputElement>('opt-alpha-matte');
 const optInvert = mustEl<HTMLInputElement>('opt-invert');
 const optDcciEnabled = mustEl<HTMLInputElement>('opt-dcci-enabled');
@@ -109,7 +118,9 @@ type PreviewViewMode = 'binarized' | 'split' | 'original';
 let queueItems: QueueItem[] = [];
 let currentSettings: EncoderSettings = { ...DEFAULT_ENCODER_SETTINGS };
 let isBusy = false;
+let busyKind: 'pdf' | 'webp' | null = null;
 let draggedId: string | null = null;
+let lastPreviewDetectedGrayscale: string | null = null;
 
 let selectedPreviewId: string | null = null;
 let previewViewMode: PreviewViewMode = 'binarized';
@@ -191,8 +202,17 @@ function updateButtons(): void {
   const count = queueItems.length;
   const noun = count === 1 ? 'page' : 'pages';
   queueCountPill.textContent = `${count} ${noun}`;
-  buildBtn.textContent = isBusy ? 'Encoding JBIG2 PDF/A-2b...' : `Build PDF/A-2b (${count} ${noun})`;
+  buildBtn.textContent =
+    isBusy && busyKind === 'pdf'
+      ? 'Encoding JBIG2 PDF/A-2b...'
+      : `Build PDF/A-2b (${count} ${noun})`;
   buildBtn.disabled = isBusy || count === 0;
+  buildWebpBtn.textContent =
+    isBusy && busyKind === 'webp'
+      ? 'Encoding Lossless WebP...'
+      : `Save Lossless WebP (${count} ${noun})`;
+  buildWebpBtn.disabled = isBusy || count === 0;
+  optWebpMode.disabled = isBusy;
   clearBtn.disabled = isBusy || count === 0;
 }
 
@@ -370,6 +390,8 @@ async function refreshQueue(): Promise<void> {
   renderQueue();
 
   if (selectedPreviewId === null) {
+    lastPreviewDetectedGrayscale = null;
+    updateAutoGrayscaleNote();
     previewEmpty.hidden = false;
     previewContent.hidden = true;
     previewBusy.hidden = true;
@@ -426,11 +448,29 @@ function scaledWolfWindowSize(baseWindow: number, zoomRatio: number): number {
   return (Math.max(1, Math.round(baseWindow)) * Math.max(1, Math.round(zoomRatio))) | 1;
 }
 
+function updateAutoGrayscaleNote(): void {
+  if (optGrayscaleMode.value !== 'auto') {
+    grayscaleAutoDetected.hidden = true;
+    grayscaleAutoDetected.textContent = '';
+    return;
+  }
+  grayscaleAutoDetected.hidden = false;
+  if (lastPreviewDetectedGrayscale) {
+    grayscaleAutoDetected.textContent = `Auto detected mode: ${formatGrayscaleLabel(
+      lastPreviewDetectedGrayscale,
+    )} (using your Matte & Invert settings).`;
+  } else {
+    grayscaleAutoDetected.textContent =
+      'Auto selects mode per image (using your Matte & Invert settings).';
+  }
+}
+
 function updateControlStates(): void {
   const mode = optBinarize.value as BinarizeMode;
   wolfFields.hidden = mode === 'threshold';
   thresholdField.hidden = mode !== 'threshold';
   optDespeckleArea.disabled = !optDespeckleEnabled.checked;
+  updateAutoGrayscaleNote();
 
   const dcciOn = optDcciEnabled.checked;
   dcciFields.hidden = !dcciOn;
@@ -459,6 +499,7 @@ function readFormSettings(): EncoderSettings {
     dcciThreshold: Number(optDcciThreshold.value),
     dcciExponent: Number(optDcciExponent.value),
     dcciZoomRatio: Number(optDcciZoom.value),
+    webpMode: optWebpMode.value as WebpMode,
     binarize: optBinarize.value as BinarizeMode,
     wolfWindowSize: Number(optWolfWindow.value),
     wolfK: Number(optWolfK.value),
@@ -486,6 +527,7 @@ function applySettingsToForm(settings: EncoderSettings): void {
   optDcciThresholdRange.value = String(clampNumber(settings.dcciThreshold, 1.0, 2.0));
   optDcciExponent.value = String(settings.dcciExponent);
   optDcciExponentRange.value = String(clampNumber(settings.dcciExponent, 0, 10));
+  optWebpMode.value = settings.webpMode;
   optBinarize.value = settings.binarize;
   optWolfWindow.value = String(settings.wolfWindowSize);
   optWolfWindowRange.value = String(clampNumber(settings.wolfWindowSize, 3, 101));
@@ -623,8 +665,10 @@ async function ensureOrigBitmap(item: QueueItem, epoch: number): Promise<void> {
   previewOrigItemId = item.id;
 }
 
-function formatGrayscaleLabel(mode: GrayscaleMode): string {
+function formatGrayscaleLabel(mode: string): string {
   switch (mode) {
+    case 'auto':
+      return 'Auto';
     case 'bt709':
       return 'BT.709';
     case 'bt601':
@@ -641,15 +685,31 @@ function formatGrayscaleLabel(mode: GrayscaleMode): string {
       return 'Blue';
     case 'autoPca':
       return 'Auto PCA';
+    default:
+      return mode;
   }
+}
+
+function summarizeDetectedModes(modes: string[]): string {
+  if (modes.length === 0) {
+    return '';
+  }
+  const unique = Array.from(new Set(modes.map((m) => formatGrayscaleLabel(m))));
+  return ` · Auto grayscale: ${unique.join(', ')}`;
 }
 
 function formatPreviewPipelineLabel(
   settings: EncoderSettings,
   usedExactBinary: boolean,
+  detectedGrayscaleMode: string | null,
 ): string {
   const parts: string[] = [];
-  if (settings.grayscaleMode !== 'bt709' || settings.invert) {
+  if (settings.grayscaleMode === 'auto') {
+    const resolved = detectedGrayscaleMode
+      ? `Auto→${formatGrayscaleLabel(detectedGrayscaleMode)}`
+      : 'Auto';
+    parts.push(settings.invert ? `${resolved}+Inv` : resolved);
+  } else if (settings.grayscaleMode !== 'bt709' || settings.invert) {
     const grayLabel = formatGrayscaleLabel(settings.grayscaleMode);
     parts.push(settings.invert ? `${grayLabel}+Inv` : grayLabel);
   }
@@ -719,13 +779,20 @@ async function runPreviewRender(): Promise<void> {
 
     drawPreviewCanvas();
 
+    lastPreviewDetectedGrayscale = result.detectedGrayscaleMode;
+    updateAutoGrayscaleNote();
+
     const inkPct =
       result.totalPixels > 0
         ? ((result.foregroundPixels / result.totalPixels) * 100).toFixed(1)
         : '0.0';
     const despecklePart =
       result.despeckledPixels > 0 ? ` · ${result.despeckledPixels} px despeckled` : '';
-    const pipeline = formatPreviewPipelineLabel(liveSettings, result.usedExactBinary);
+    const pipeline = formatPreviewPipelineLabel(
+      liveSettings,
+      result.usedExactBinary,
+      result.detectedGrayscaleMode,
+    );
     previewStats.textContent = `${result.width}×${result.height} · ${pipeline} · ${inkPct}% ink${despecklePart} · ${result.elapsedMs} ms`;
   } catch (err) {
     if (epoch === previewEpoch) {
@@ -746,6 +813,8 @@ function schedulePreview(delayMs = 120): void {
   }
 
   if (selectedPreviewId === null) {
+    lastPreviewDetectedGrayscale = null;
+    updateAutoGrayscaleNote();
     previewEmpty.hidden = false;
     previewContent.hidden = true;
     previewBusy.hidden = true;
@@ -771,7 +840,7 @@ function schedulePreview(delayMs = 120): void {
   }, delayMs);
 }
 
-function renderProgress(progress: WorkerProgressMessage): void {
+function renderProgress(progress: WorkerProgressMessage, targetLabel = 'JBIG2 PDF/A-2b'): void {
   statusBox.hidden = false;
   const total = Math.max(1, progress.totalPages);
   let pct = Math.round(((progress.pageIndex + 0.5) / total) * 80);
@@ -783,8 +852,14 @@ function renderProgress(progress: WorkerProgressMessage): void {
     pct = Math.round(((progress.pageIndex + 0.75) / total) * 80);
     label = `Binarizing ${progress.pageIndex + 1}/${total}: ${progress.filename}`;
   } else if (progress.stage === 'encoding') {
-    pct = 90;
-    label = `Encoding ${total} ${total === 1 ? 'page' : 'pages'} into JBIG2 PDF/A-2b...`;
+    pct =
+      targetLabel === 'Lossless WebP'
+        ? Math.round(((progress.pageIndex + 0.8) / total) * 90)
+        : 90;
+    label =
+      targetLabel === 'Lossless WebP'
+        ? `Encoding WebP ${progress.pageIndex + 1}/${total}: ${progress.filename}`
+        : `Encoding ${total} ${total === 1 ? 'page' : 'pages'} into ${targetLabel}...`;
   }
   statusText.textContent = label;
   statusPct.textContent = `${pct}%`;
@@ -823,6 +898,7 @@ function downloadBlobAndRevoke(blob: Blob, filename: string): Promise<void> {
 async function handleBuildPdf(): Promise<void> {
   if (isBusy || queueItems.length === 0) return;
   isBusy = true;
+  busyKind = 'pdf';
   errorBox.hidden = true;
   resultBox.hidden = true;
   statusBox.hidden = false;
@@ -839,7 +915,9 @@ async function handleBuildPdf(): Promise<void> {
       filename: item.filename,
     }));
 
-    const result = await encodeBlobsToPdf(pages, currentSettings, renderProgress);
+    const result = await encodeBlobsToPdf(pages, currentSettings, (p) =>
+      renderProgress(p, 'JBIG2 PDF/A-2b'),
+    );
     progressBar.style.width = '100%';
     statusPct.textContent = '100%';
     statusText.textContent = 'Saving PDF/A-2b...';
@@ -859,11 +937,12 @@ async function handleBuildPdf(): Promise<void> {
       result.byteLength > 0 && result.rawBitmapBytes > 0
         ? `${(result.rawBitmapBytes / result.byteLength).toFixed(1)}x vs 1-bit`
         : 'compressed';
+    const autoPart = summarizeDetectedModes(result.detectedGrayscaleModes);
 
     resultBox.hidden = false;
     resultBox.textContent = `Built ${filename} (${result.pageCount} ${
       result.pageCount === 1 ? 'page' : 'pages'
-    }, ${formatBytes(result.byteLength)}, ${ratio} in ${result.elapsedMs} ms).`;
+    }, ${formatBytes(result.byteLength)}, ${ratio} in ${result.elapsedMs} ms${autoPart}).`;
 
     if (currentSettings.clearQueueAfterExport) {
       await clearQueue();
@@ -875,6 +954,78 @@ async function handleBuildPdf(): Promise<void> {
     errorBox.textContent = err instanceof Error ? err.message : String(err);
   } finally {
     isBusy = false;
+    busyKind = null;
+    renderQueue();
+  }
+}
+
+async function handleSaveWebp(): Promise<void> {
+  if (isBusy || queueItems.length === 0) return;
+  isBusy = true;
+  busyKind = 'webp';
+  errorBox.hidden = true;
+  resultBox.hidden = true;
+  statusBox.hidden = false;
+  statusText.textContent = 'Initializing WebAssembly worker...';
+  statusPct.textContent = '0%';
+  progressBar.style.width = '5%';
+  renderQueue();
+
+  try {
+    await persistFormSettings();
+    previewClient.dispose();
+    const pages = queueItems.map((item) => ({
+      blob: item.blob,
+      filename: item.filename,
+    }));
+
+    const result = await encodeBlobsToWebp(pages, currentSettings, (p) =>
+      renderProgress(p, 'Lossless WebP'),
+    );
+    progressBar.style.width = '100%';
+    statusPct.textContent = '100%';
+    statusText.textContent = 'Saving Lossless WebP...';
+
+    const filenames = deduplicateWebpFilenames(result.pages.map((p) => p.filename));
+    let totalBytes = 0;
+    const detectedModes: string[] = [];
+
+    for (let i = 0; i < result.pages.length; i += 1) {
+      const page = result.pages[i];
+      const outName = filenames[i] ?? `page-${i + 1}.webp`;
+      if (!page) {
+        continue;
+      }
+      totalBytes += page.byteLength;
+      if (page.detectedGrayscaleMode) {
+        detectedModes.push(page.detectedGrayscaleMode);
+      }
+      await downloadBlobAndRevoke(new Blob([page.webpBuffer], { type: 'image/webp' }), outName);
+    }
+
+    const modeLabel = currentSettings.webpMode === 'grayscale' ? '8-bit grayscale' : '1-bit binarized';
+    const autoPart = summarizeDetectedModes(detectedModes);
+    const savedLabel =
+      result.pages.length === 1
+        ? (filenames[0] ?? 'image.webp')
+        : `${result.pages.length} .webp files`;
+
+    resultBox.hidden = false;
+    resultBox.textContent = `Saved ${savedLabel} (${modeLabel}, ${formatBytes(
+      totalBytes,
+    )} in ${result.elapsedMs} ms${autoPart}).`;
+
+    if (currentSettings.clearQueueAfterExport) {
+      await clearQueue();
+      await refreshQueue();
+      await notifyBadgeSync();
+    }
+  } catch (err) {
+    errorBox.hidden = false;
+    errorBox.textContent = err instanceof Error ? err.message : String(err);
+  } finally {
+    isBusy = false;
+    busyKind = null;
     renderQueue();
   }
 }
@@ -965,6 +1116,10 @@ async function init(): Promise<void> {
     void handleBuildPdf();
   });
 
+  buildWebpBtn.addEventListener('click', () => {
+    void handleSaveWebp();
+  });
+
   const settingInputs = [
     optGrayscaleMode,
     optAlphaMatte,
@@ -973,6 +1128,7 @@ async function init(): Promise<void> {
     optDcciZoom,
     optDcciThreshold,
     optDcciExponent,
+    optWebpMode,
     optBinarize,
     optWolfWindow,
     optWolfK,
@@ -1014,6 +1170,13 @@ async function init(): Promise<void> {
   }
 
   optBinarize.addEventListener('change', () => {
+    updateControlStates();
+  });
+
+  optGrayscaleMode.addEventListener('change', () => {
+    if (optGrayscaleMode.value !== 'auto') {
+      lastPreviewDetectedGrayscale = null;
+    }
     updateControlStates();
   });
 

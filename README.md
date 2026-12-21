@@ -89,12 +89,13 @@ Output format is inferred from the `--output` extension (`.jb2`, `.jbig2`, or `.
 | Flag | Default | Description |
 | --- | --- | --- |
 | `<INPUTS>...` | *(required)* | One or more input images (`PNG`, `JPEG`, `TIFF`, `BMP`, `GIF`, `PNM`, `WebP`). |
-| `-o, --output <PATH>` | *(required)* | Output file path (`.jb2` or `.pdf`). |
-| `-f, --format <FORMAT>` | Inferred | Output container format: `jb2` or `pdf`. |
+| `-o, --output <PATH>` | *(required)* | Output file path (`.jb2`, `.pdf`, or `.webp`). |
+| `-f, --format <FORMAT>` | Inferred | Output container format: `jb2`, `pdf`, or `webp` (single input image per `.webp`). |
+| `--webp-mode <MODE>` | `binarized` | Lossless WebP pixel content when `--format webp` is used: `binarized` (1-bit) or `grayscale` (8-bit pre-binarization). |
 | `--mode <MODE>` | `auto` | Encoding strategy: `auto`, `symbol-text`, or `generic`. |
 | `--residual <STRATEGY>` | `auto` | Residual closure strategy: `auto`, `generic`, or `refinement`. |
 | `--binarize <MODE>` | `auto` | Binarization mode: `auto` (bit-exact passthrough for 2-color inputs, Wolf-Jolion otherwise), `wolf-jolion`, or `threshold`. |
-| `--grayscale <MODE>` | `bt709` | Color-to-grayscale strategy applied prior to upscaling and binarization: `bt709`, `bt601`, `min-channel`, `max-channel`, `red-channel`, `green-channel`, `blue-channel`, or `auto-pca`. |
+| `--grayscale <MODE>` | `bt709` | Color-to-grayscale strategy applied prior to upscaling and binarization: `auto` (smart mode detection logged via `-v`), `bt709`, `bt601`, `min-channel`, `max-channel`, `red-channel`, `green-channel`, `blue-channel`, or `auto-pca`. |
 | `--alpha-matte <0..=255>` | `255` | Background matte gray level used when compositing translucent RGBA inputs. |
 | `--invert` | `false` | Invert grayscale luminance (`255 - y`) for light-on-dark images before upscaling/binarization. |
 | `--dcci [<SPEC>]` | Disabled | Upscale grayscale 2x using DCCI prior to binarization (`default`, `<zoom>`, `<threshold>,<exponent>[,<zoom>]`, or `threshold=T,exponent=K,zoom=2`; only zoom ratio `2` is supported; automatically scales Wolf-Jolion window size, e.g. `15` → `31`). |
@@ -212,7 +213,8 @@ Input Image(s)
 | `src/cluster.rs` | Exact `FxHashMap` deduplication, near-match alignment/XOR clustering, and weighted medoid selection. |
 | `src/residual.rs` | Mathematical losslessness closure layer selecting optimal Type 38 (`OR`/`XOR`) or Type 42 (`REPLACE`) residuals. |
 | `src/pdf.rs` | Pure-Rust PDF/A-2b writer (`pdf-writer` + `xmp-writer`), `PdfMetadata`, `PdfTimestamp`, and atomic file output. |
-| `src/grayscale.rs` | Color-to-grayscale conversion (`BT.709`, `BT.601`, channel projections, `AutoPca`) with division-free alpha compositing. |
+| `src/webp.rs` | Optional (`webp` feature) lossless WebP (`VP8L`) encoder for 1-bit `BitImage` and 8-bit grayscale images via `image-webp`. |
+| `src/grayscale.rs` | Color-to-grayscale conversion (`BT.709`, `BT.601`, channel projections, `AutoPca`), auto mode detection, and division-free alpha compositing. |
 | `src/dcci.rs` | Dependency-free 2x Directional Cubic Convolution Interpolation (DCCI) grayscale upscaler for native and WebAssembly pipelines. |
 | `src/wolf_jolion.rs` | $O(W \cdot H)$ integral-image Wolf-Jolion adaptive binarization, fixed thresholding, and exact-binary detection. |
 | `src/main.rs` | `sambig2-lossless` CLI front end (`cli` feature). |

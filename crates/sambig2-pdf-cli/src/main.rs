@@ -10,6 +10,7 @@
 use std::{
     error::Error,
     fmt,
+    io::Write,
     path::{Path, PathBuf},
     process::ExitCode,
     time::Instant,
@@ -19,11 +20,12 @@ use clap::{ArgAction, Parser, ValueEnum};
 use sambig2_pdf_core::{
     BitImage, ConnectedComponentsConfig, DcciError, DcciParams, EncoderConfig, EncodingMode,
     GenericTemplate, GrayscaleError, GrayscaleMode, GrayscaleOptions, PdfMetadata, PdfTimestamp,
-    ReferenceCorner, RefinementTemplate, ResidualStrategy, StripSize, WolfJolionConfig,
-    encode_pdf_document_with_metadata, encode_standalone, encode_standalone_multipage,
-    fixed_threshold_binarize, remove_small_components, rgb_to_grayscale, rgba_to_grayscale,
-    try_convert_already_binary_luma, upscale_dcci_2x_with_params, wolf_jolion_binarize,
-    write_atomic,
+    ReferenceCorner, RefinementTemplate, ResidualStrategy, StripSize, WebpError, WolfJolionConfig,
+    detect_grayscale_options, detect_rgb_grayscale_options, encode_bitimage_lossless_webp,
+    encode_luma_lossless_webp, encode_pdf_document_with_metadata, encode_standalone,
+    encode_standalone_multipage, fixed_threshold_binarize, remove_small_components,
+    rgb_to_grayscale, rgba_to_grayscale, try_convert_already_binary_luma,
+    upscale_dcci_2x_with_params, wolf_jolion_binarize, write_atomic,
 };
 use tracing::{debug, error, info};
 use tracing_subscriber::EnvFilter;
@@ -35,6 +37,17 @@ enum OutputFormat {
     Jb2,
     /// Self-contained PDF/A-2b (PDF 1.7) wrapping `/Filter /JBIG2Decode` (+ shared `/JBIG2Globals`).
     Pdf,
+    /// Lossless WebP (`VP8L`) single-image output (`.webp`).
+    Webp,
+}
+
+/// Pixel stage written when `--format webp` is selected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliWebpMode {
+    /// Save final binarized 1-bit monochrome output (after optional DCCI, binarization, and `--cc`).
+    Binarized,
+    /// Save pre-binarization 8-bit grayscale output (after grayscale conversion and optional DCCI).
+    Grayscale,
 }
 
 /// Source-image binarization strategy.
@@ -70,9 +83,11 @@ enum CliResidualStrategy {
     Refinement,
 }
 
-/// CLI mirror of [`GrayscaleMode`].
+/// CLI color-to-grayscale conversion strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliGrayscaleMode {
+    /// Automatically detect the best grayscale mode per image while respecting `--alpha-matte` and `--invert`.
+    Auto,
     /// ITU-R BT.709 perceptual luma matching sRGB primaries.
     Bt709,
     /// ITU-R BT.601 luma matching legacy JPEG YCbCr.
@@ -91,17 +106,18 @@ enum CliGrayscaleMode {
     AutoPca,
 }
 
-impl From<CliGrayscaleMode> for GrayscaleMode {
-    fn from(mode: CliGrayscaleMode) -> Self {
-        match mode {
-            CliGrayscaleMode::Bt709 => Self::Bt709,
-            CliGrayscaleMode::Bt601 => Self::Bt601,
-            CliGrayscaleMode::MinChannel => Self::MinChannel,
-            CliGrayscaleMode::MaxChannel => Self::MaxChannel,
-            CliGrayscaleMode::RedChannel => Self::RedChannel,
-            CliGrayscaleMode::GreenChannel => Self::GreenChannel,
-            CliGrayscaleMode::BlueChannel => Self::BlueChannel,
-            CliGrayscaleMode::AutoPca => Self::AutoPca,
+impl CliGrayscaleMode {
+    const fn to_explicit_mode(self) -> Option<GrayscaleMode> {
+        match self {
+            Self::Auto => None,
+            Self::Bt709 => Some(GrayscaleMode::Bt709),
+            Self::Bt601 => Some(GrayscaleMode::Bt601),
+            Self::MinChannel => Some(GrayscaleMode::MinChannel),
+            Self::MaxChannel => Some(GrayscaleMode::MaxChannel),
+            Self::RedChannel => Some(GrayscaleMode::RedChannel),
+            Self::GreenChannel => Some(GrayscaleMode::GreenChannel),
+            Self::BlueChannel => Some(GrayscaleMode::BlueChannel),
+            Self::AutoPca => Some(GrayscaleMode::AutoPca),
         }
     }
 }
@@ -116,6 +132,7 @@ enum CliError {
     DcciConfig(DcciError),
     Dcci { path: PathBuf, source: DcciError },
     WolfJolion { path: PathBuf, source: sambig2_pdf_core::WolfJolionError },
+    Webp { path: PathBuf, source: WebpError },
 }
 
 impl fmt::Display for CliError {
@@ -136,6 +153,9 @@ impl fmt::Display for CliError {
             Self::WolfJolion { path, source } => {
                 write!(f, "failed to binarize '{}': {source}", path.display())
             }
+            Self::Webp { path, source } => {
+                write!(f, "failed to encode lossless WebP for '{}': {source}", path.display())
+            }
         }
     }
 }
@@ -150,6 +170,7 @@ impl Error for CliError {
             Self::DcciConfig(source) => Some(source),
             Self::Dcci { source, .. } => Some(source),
             Self::WolfJolion { source, .. } => Some(source),
+            Self::Webp { source, .. } => Some(source),
         }
     }
 }
@@ -162,13 +183,17 @@ struct Cli {
     #[arg(required = true)]
     inputs: Vec<PathBuf>,
 
-    /// Output file path (`.jb2` or `.pdf`).
+    /// Output file path (`.jb2`, `.pdf`, or `.webp`).
     #[arg(short, long)]
     output: PathBuf,
 
     /// Output container format (inferred from `--output` extension when omitted).
     #[arg(short, long, value_enum)]
     format: Option<OutputFormat>,
+
+    /// Lossless WebP pixel content when `--format webp` is used (`binarized` 1-bit or `grayscale` 8-bit).
+    #[arg(long, value_enum)]
+    webp_mode: Option<CliWebpMode>,
 
     /// Encoding mode.
     #[arg(long, value_enum, default_value_t = CliEncodingMode::Auto)]
@@ -359,59 +384,147 @@ fn resolve_format(cli: &Cli) -> Result<OutputFormat, CliError> {
     match ext.as_deref() {
         Some("jb2" | "jbig2") => Ok(OutputFormat::Jb2),
         Some("pdf") => Ok(OutputFormat::Pdf),
+        Some("webp") => Ok(OutputFormat::Webp),
         _ => Err(CliError::Message(format!(
-            "cannot infer output format from '{}'; specify `--format jb2` or `--format pdf`",
+            "cannot infer output format from '{}'; specify `--format jb2`, `--format pdf`, or `--format webp`",
             cli.output.display()
         ))),
     }
 }
 
+fn write_atomic_tempfile(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let parent = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(data)?;
+    tmp.flush()?;
+    tmp.persist(path).map_err(|err| err.error)?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+struct GrayscaleRequest {
+    mode: CliGrayscaleMode,
+    alpha_matte: u8,
+    invert: bool,
+}
+
+struct PreparedGrayscale {
+    luma: Vec<u8>,
+    width: u32,
+    height: u32,
+    effective_wj: WolfJolionConfig,
+}
+
 fn convert_dynamic_image_to_grayscale(
     dyn_img: image::DynamicImage,
     path: &Path,
-    gray_options: GrayscaleOptions,
-) -> Result<(Vec<u8>, u32, u32), CliError> {
+    request: GrayscaleRequest,
+) -> Result<(Vec<u8>, u32, u32, GrayscaleOptions), CliError> {
+    let explicit_mode = request.mode.to_explicit_mode();
+    let alpha_matte = request.alpha_matte;
+    let invert = request.invert;
     match dyn_img {
-        image::DynamicImage::ImageLuma8(gray) if gray_options.mode != GrayscaleMode::AutoPca => {
+        image::DynamicImage::ImageLuma8(gray) if explicit_mode != Some(GrayscaleMode::AutoPca) => {
             let (width, height) = gray.dimensions();
+            let resolved_mode = explicit_mode.unwrap_or(GrayscaleMode::Bt709);
+            if explicit_mode.is_none() {
+                info!(
+                    path = %path.display(),
+                    selected_mode = %resolved_mode,
+                    alpha_matte,
+                    invert,
+                    "auto-detected grayscale mode"
+                );
+            }
             let mut luma = gray.into_raw();
-            if gray_options.invert {
+            if invert {
                 for px in &mut luma {
                     *px ^= 0xFF;
                 }
             }
-            Ok((luma, width, height))
+            let opts = GrayscaleOptions::new()
+                .with_mode(resolved_mode)
+                .with_alpha_matte(alpha_matte)
+                .with_invert(invert);
+            Ok((luma, width, height, opts))
         }
         image::DynamicImage::ImageRgb8(rgb) => {
             let (width, height) = rgb.dimensions();
-            let luma = rgb_to_grayscale(rgb.as_raw(), gray_options)
+            let resolved_mode = match explicit_mode {
+                Some(m) => m,
+                None => {
+                    let detected =
+                        detect_rgb_grayscale_options(rgb.as_raw(), width as usize, height as usize)
+                            .map_err(|source| CliError::Grayscale {
+                                path: path.to_path_buf(),
+                                source,
+                            })?;
+                    info!(
+                        path = %path.display(),
+                        selected_mode = %detected.mode,
+                        alpha_matte,
+                        invert,
+                        "auto-detected grayscale mode"
+                    );
+                    detected.mode
+                }
+            };
+            let opts = GrayscaleOptions::new()
+                .with_mode(resolved_mode)
+                .with_alpha_matte(alpha_matte)
+                .with_invert(invert);
+            let luma = rgb_to_grayscale(rgb.as_raw(), opts)
                 .map_err(|source| CliError::Grayscale { path: path.to_path_buf(), source })?;
-            Ok((luma, width, height))
+            Ok((luma, width, height, opts))
         }
         other => {
             let rgba = other.into_rgba8();
             let (width, height) = rgba.dimensions();
-            let luma = rgba_to_grayscale(rgba.as_raw(), gray_options)
+            let resolved_mode = match explicit_mode {
+                Some(m) => m,
+                None => {
+                    let detected =
+                        detect_grayscale_options(rgba.as_raw(), width as usize, height as usize)
+                            .map_err(|source| CliError::Grayscale {
+                                path: path.to_path_buf(),
+                                source,
+                            })?;
+                    info!(
+                        path = %path.display(),
+                        selected_mode = %detected.mode,
+                        alpha_matte,
+                        invert,
+                        "auto-detected grayscale mode"
+                    );
+                    detected.mode
+                }
+            };
+            let opts = GrayscaleOptions::new()
+                .with_mode(resolved_mode)
+                .with_alpha_matte(alpha_matte)
+                .with_invert(invert);
+            let luma = rgba_to_grayscale(rgba.as_raw(), opts)
                 .map_err(|source| CliError::Grayscale { path: path.to_path_buf(), source })?;
-            Ok((luma, width, height))
+            Ok((luma, width, height, opts))
         }
     }
 }
 
-fn load_and_binarize(
+fn load_and_prepare_grayscale(
     path: &Path,
-    gray_options: GrayscaleOptions,
+    gray_request: GrayscaleRequest,
     dcci_params: Option<DcciParams>,
-    binarize_mode: BinarizeMode,
     wj_config: &WolfJolionConfig,
-    threshold: u8,
-) -> Result<BitImage, CliError> {
+) -> Result<PreparedGrayscale, CliError> {
     let t0 = Instant::now();
     let dyn_img =
         image::open(path).map_err(|source| CliError::Image { path: path.to_path_buf(), source })?;
     let color = dyn_img.color();
-    let (mut raw_luma, mut width, mut height) =
-        convert_dynamic_image_to_grayscale(dyn_img, path, gray_options)?;
+    let (mut raw_luma, mut width, mut height, gray_options) =
+        convert_dynamic_image_to_grayscale(dyn_img, path, gray_request)?;
 
     debug!(
         path = %path.display(),
@@ -459,39 +572,64 @@ fn load_and_binarize(
         *wj_config
     };
 
+    Ok(PreparedGrayscale { luma: raw_luma, width, height, effective_wj })
+}
+
+fn binarize_prepared(
+    path: &Path,
+    prepared: &PreparedGrayscale,
+    binarize_mode: BinarizeMode,
+    threshold: u8,
+) -> Result<BitImage, CliError> {
     let t_bin = Instant::now();
     let (bit_img, method) = match binarize_mode {
         BinarizeMode::Auto => {
-            if let Some(exact) = try_convert_already_binary_luma(&raw_luma, width, height)
-                .map_err(|source| CliError::WolfJolion { path: path.to_path_buf(), source })?
+            if let Some(exact) =
+                try_convert_already_binary_luma(&prepared.luma, prepared.width, prepared.height)
+                    .map_err(|source| CliError::WolfJolion { path: path.to_path_buf(), source })?
             {
                 (exact, "exact_binary")
             } else {
-                let bw = wolf_jolion_binarize(&raw_luma, width, height, &effective_wj)
-                    .map_err(|source| CliError::WolfJolion { path: path.to_path_buf(), source })?;
+                let bw = wolf_jolion_binarize(
+                    &prepared.luma,
+                    prepared.width,
+                    prepared.height,
+                    &prepared.effective_wj,
+                )
+                .map_err(|source| CliError::WolfJolion { path: path.to_path_buf(), source })?;
                 (bw, "wolf_jolion_auto")
             }
         }
         BinarizeMode::WolfJolion => {
-            let bw = wolf_jolion_binarize(&raw_luma, width, height, &effective_wj)
-                .map_err(|source| CliError::WolfJolion { path: path.to_path_buf(), source })?;
+            let bw = wolf_jolion_binarize(
+                &prepared.luma,
+                prepared.width,
+                prepared.height,
+                &prepared.effective_wj,
+            )
+            .map_err(|source| CliError::WolfJolion { path: path.to_path_buf(), source })?;
             (bw, "wolf_jolion")
         }
         BinarizeMode::Threshold => {
-            let bw = fixed_threshold_binarize(&raw_luma, width, height, threshold)
-                .map_err(|source| CliError::WolfJolion { path: path.to_path_buf(), source })?;
+            let bw = fixed_threshold_binarize(
+                &prepared.luma,
+                prepared.width,
+                prepared.height,
+                threshold,
+            )
+            .map_err(|source| CliError::WolfJolion { path: path.to_path_buf(), source })?;
             (bw, "fixed_threshold")
         }
     };
 
-    let total_px = u64::from(width) * u64::from(height);
+    let total_px = u64::from(prepared.width) * u64::from(prepared.height);
     let fg_px = bit_img.count_ones();
     let density_pct = if total_px > 0 { (fg_px as f64) * 100.0 / (total_px as f64) } else { 0.0 };
     debug!(
         path = %path.display(),
         method,
-        window_size = effective_wj.window_size,
-        k = effective_wj.k,
+        window_size = prepared.effective_wj.window_size,
+        k = prepared.effective_wj.k,
         fg_pixels = fg_px,
         density_pct = format_args!("{density_pct:.2}"),
         binarize_ms = t_bin.elapsed().as_secs_f64() * 1000.0,
@@ -499,6 +637,18 @@ fn load_and_binarize(
     );
 
     Ok(bit_img)
+}
+
+fn load_and_binarize(
+    path: &Path,
+    gray_request: GrayscaleRequest,
+    dcci_params: Option<DcciParams>,
+    binarize_mode: BinarizeMode,
+    wj_config: &WolfJolionConfig,
+    threshold: u8,
+) -> Result<BitImage, CliError> {
+    let prepared = load_and_prepare_grayscale(path, gray_request, dcci_params, wj_config)?;
+    binarize_prepared(path, &prepared, binarize_mode, threshold)
 }
 
 fn build_encoder_config(cli: &Cli) -> EncoderConfig {
@@ -559,26 +709,111 @@ fn build_pdf_metadata(cli: &Cli) -> PdfMetadata {
 fn run(cli: &Cli) -> Result<(), CliError> {
     let format = resolve_format(cli)?;
     let dcci_params = resolve_dcci_params(cli)?;
-    let gray_options = GrayscaleOptions::new()
-        .with_mode(cli.grayscale.into())
-        .with_alpha_matte(cli.alpha_matte)
-        .with_invert(cli.invert);
+
+    if format != OutputFormat::Webp && cli.webp_mode.is_some() {
+        return Err(CliError::Message(
+            "`--webp-mode` is only supported with `--format webp` (or `.webp` output)".to_owned(),
+        ));
+    }
+
+    if format == OutputFormat::Webp {
+        let [input_path] = cli.inputs.as_slice() else {
+            return Err(CliError::Message(
+                "`--format webp` accepts exactly one input image per output `.webp` file"
+                    .to_owned(),
+            ));
+        };
+        let webp_mode = cli.webp_mode.unwrap_or(CliWebpMode::Binarized);
+        debug!(
+            ?format,
+            ?webp_mode,
+            grayscale = ?cli.grayscale,
+            alpha_matte = cli.alpha_matte,
+            invert = cli.invert,
+            ?dcci_params,
+            "starting lossless WebP encoding"
+        );
+
+        let prepared = load_and_prepare_grayscale(
+            input_path,
+            GrayscaleRequest {
+                mode: cli.grayscale,
+                alpha_matte: cli.alpha_matte,
+                invert: cli.invert,
+            },
+            dcci_params,
+            &cli.wolf_jolion,
+        )?;
+        let t_enc = Instant::now();
+        let (encoded, raw_bytes) = match webp_mode {
+            CliWebpMode::Grayscale => {
+                let bytes =
+                    encode_luma_lossless_webp(&prepared.luma, prepared.width, prepared.height)
+                        .map_err(|source| CliError::Webp { path: input_path.clone(), source })?;
+                (bytes, prepared.luma.len())
+            }
+            CliWebpMode::Binarized => {
+                let mut img =
+                    binarize_prepared(input_path, &prepared, cli.binarize, cli.threshold)?;
+                if let Some(cc_config) = &cli.cc {
+                    let t_cc = Instant::now();
+                    let removed_pixels = remove_small_components(&mut img, cc_config);
+                    debug!(
+                        path = %input_path.display(),
+                        area_threshold = cc_config.area_threshold,
+                        removed_pixels,
+                        fg_pixels = img.count_ones(),
+                        cc_ms = format_args!("{:.2}", t_cc.elapsed().as_secs_f64() * 1000.0),
+                        "removed small connected components"
+                    );
+                }
+                let bytes = encode_bitimage_lossless_webp(&img)
+                    .map_err(|source| CliError::Webp { path: input_path.clone(), source })?;
+                (bytes, img.as_bytes().len())
+            }
+        };
+        let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
+
+        write_atomic_tempfile(&cli.output, &encoded)
+            .map_err(|source| CliError::Io { path: cli.output.clone(), source })?;
+
+        let ratio =
+            if !encoded.is_empty() { (raw_bytes as f64) / (encoded.len() as f64) } else { 0.0 };
+        info!(
+            output = %cli.output.display(),
+            ?format,
+            ?webp_mode,
+            width = prepared.width,
+            height = prepared.height,
+            raw_bytes,
+            output_bytes = encoded.len(),
+            ratio = format_args!("{ratio:.2}x"),
+            encode_ms = format_args!("{enc_ms:.2}"),
+            "wrote lossless WebP output"
+        );
+        return Ok(());
+    }
+
     let config = build_encoder_config(cli);
     debug!(
         ?format,
         ?config,
-        ?gray_options,
+        grayscale = ?cli.grayscale,
+        alpha_matte = cli.alpha_matte,
+        invert = cli.invert,
         ?dcci_params,
         inputs = cli.inputs.len(),
         "starting jbig2 encoding"
     );
 
+    let gray_request =
+        GrayscaleRequest { mode: cli.grayscale, alpha_matte: cli.alpha_matte, invert: cli.invert };
     let mut pages = Vec::with_capacity(cli.inputs.len());
     let mut raw_bytes = 0usize;
     for path in &cli.inputs {
         let mut img = load_and_binarize(
             path,
-            gray_options,
+            gray_request,
             dcci_params,
             cli.binarize,
             &cli.wolf_jolion,
@@ -616,6 +851,7 @@ fn run(cli: &Cli) -> Result<(), CliError> {
             let metadata = build_pdf_metadata(cli);
             encode_pdf_document_with_metadata(&pages, &config, &metadata)
         }
+        OutputFormat::Webp => unreachable!("webp format handled above"),
     };
     let enc_ms = t_enc.elapsed().as_secs_f64() * 1000.0;
 
@@ -701,9 +937,24 @@ mod tests {
     fn cli_parses_dcci_and_grayscale_flag_variants() -> Result<(), Box<dyn std::error::Error>> {
         let none = Cli::try_parse_from(["sambig2-lossless", "in.png", "-o", "out.pdf"])?;
         assert_eq!(resolve_dcci_params(&none)?, None);
-        assert_eq!(GrayscaleMode::from(none.grayscale), GrayscaleMode::Bt709);
+        assert_eq!(none.grayscale, super::CliGrayscaleMode::Bt709);
         assert_eq!(none.alpha_matte, 255);
         assert!(!none.invert);
+        assert_eq!(none.webp_mode, None);
+
+        let auto_gray = Cli::try_parse_from([
+            "sambig2-lossless",
+            "in.png",
+            "-o",
+            "out.webp",
+            "--grayscale",
+            "auto",
+            "--webp-mode",
+            "grayscale",
+        ])?;
+        assert_eq!(auto_gray.grayscale, super::CliGrayscaleMode::Auto);
+        assert_eq!(auto_gray.webp_mode, Some(super::CliWebpMode::Grayscale));
+        assert_eq!(super::resolve_format(&auto_gray)?, super::OutputFormat::Webp);
 
         let bare = Cli::try_parse_from(["sambig2-lossless", "in.png", "-o", "out.pdf", "--dcci"])?;
         assert_eq!(resolve_dcci_params(&bare)?, Some(DcciParams::default()));
@@ -724,7 +975,7 @@ mod tests {
             resolve_dcci_params(&kv)?,
             Some(DcciParams { threshold: 1.3, exponent: 3, zoom_ratio: 2 })
         );
-        assert_eq!(GrayscaleMode::from(kv.grayscale), GrayscaleMode::AutoPca);
+        assert_eq!(kv.grayscale.to_explicit_mode(), Some(GrayscaleMode::AutoPca));
         assert_eq!(kv.alpha_matte, 0);
         assert!(kv.invert);
 
@@ -787,7 +1038,7 @@ mod tests {
     #[test]
     fn cli_load_and_binarize_converts_color_before_2x_dcci()
     -> Result<(), Box<dyn std::error::Error>> {
-        use sambig2_pdf_core::{GrayscaleOptions, WolfJolionConfig};
+        use sambig2_pdf_core::WolfJolionConfig;
 
         let (w, h) = (16u32, 16u32);
 
@@ -808,7 +1059,11 @@ mod tests {
         trans.save(&trans_path)?;
         let trans_res = super::load_and_binarize(
             &trans_path,
-            GrayscaleOptions::default(),
+            super::GrayscaleRequest {
+                mode: super::CliGrayscaleMode::Bt709,
+                alpha_matte: 255,
+                invert: false,
+            },
             Some(DcciParams::default()),
             super::BinarizeMode::WolfJolion,
             &WolfJolionConfig::default(),
@@ -821,7 +1076,7 @@ mod tests {
         assert_eq!(trans_img.pixel(0, 0), 0, "transparent corner must composite to white");
         assert_eq!(trans_img.pixel(16, 16), 1, "upscaled stroke center must binarize to black");
 
-        // 2. Isoluminant red-on-teal color image converted via AutoPCA prior to 2x DCCI.
+        // 2. Isoluminant red-on-teal color image auto-detected as AutoPca prior to 2x DCCI.
         let mut color = image::RgbaImage::new(w, h);
         for y in 0..h {
             for x in 0..w {
@@ -838,7 +1093,11 @@ mod tests {
         color.save(&color_path)?;
         let color_res = super::load_and_binarize(
             &color_path,
-            GrayscaleOptions::new().with_mode(GrayscaleMode::AutoPca),
+            super::GrayscaleRequest {
+                mode: super::CliGrayscaleMode::Auto,
+                alpha_matte: 255,
+                invert: false,
+            },
             Some(DcciParams::new(1.25, 3, 2)?),
             super::BinarizeMode::WolfJolion,
             &WolfJolionConfig::default(),

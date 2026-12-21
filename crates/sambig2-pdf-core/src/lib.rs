@@ -33,6 +33,8 @@ pub mod residual;
 pub mod segment;
 pub mod symdict;
 pub mod text;
+#[cfg(feature = "webp")]
+pub mod webp;
 pub mod wolf_jolion;
 
 #[cfg(test)]
@@ -49,8 +51,9 @@ pub use dcci::{
 };
 pub use generic::{GenericRegionParams, GenericTemplate};
 pub use grayscale::{
-    GrayscaleError, GrayscaleMode, GrayscaleOptions, rgb_to_grayscale, rgb_to_grayscale_into,
-    rgba_to_grayscale, rgba_to_grayscale_into,
+    GrayscaleError, GrayscaleMode, GrayscaleOptions, detect_grayscale_options,
+    detect_rgb_grayscale_options, rgb_to_grayscale, rgb_to_grayscale_into, rgba_to_grayscale,
+    rgba_to_grayscale_into,
 };
 #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
 pub use pdf::write_atomic;
@@ -63,6 +66,8 @@ pub use residual::{EncodedResidual, ResidualParams, ResidualStrategy};
 pub use segment::{CombinationOperator, PageInfo, RegionSegmentInfo, SegmentType};
 pub use symdict::{EncodedSymbolDict, SymbolDictParams};
 pub use text::{ReferenceCorner, StripSize, SymbolInstance, SymbolRefinement, TextRegionParams};
+#[cfg(feature = "webp")]
+pub use webp::{WebpError, encode_bitimage_lossless_webp, encode_luma_lossless_webp};
 pub use wolf_jolion::{
     WolfJolionConfig, WolfJolionError, WolfJolionStats, fixed_threshold_binarize,
     try_convert_already_binary_luma, wolf_jolion_binarize,

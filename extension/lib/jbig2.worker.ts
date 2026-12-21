@@ -1,11 +1,19 @@
-import init, { PdfSession, preview_binarize, type PreviewBitmap } from '../src/wasm/sambig2_pdf_wasm.js';
+import init, {
+  PdfSession,
+  encode_lossless_webp,
+  preview_binarize,
+  type PreviewBitmap,
+  type WebpResult,
+} from '../src/wasm/sambig2_pdf_wasm.js';
 import wasmUrl from '../src/wasm/sambig2_pdf_wasm_bg.wasm?url';
 import { decodeImageToPixels } from './decode';
 import type {
   WorkerEncodeRequest,
+  WorkerEncodeWebpRequest,
   WorkerInMessage,
   WorkerOutMessage,
   WorkerPreviewRequest,
+  WorkerWebpPageItem,
 } from './types';
 
 const workerScope = self as unknown as {
@@ -106,6 +114,7 @@ async function handleEncodePages(req: WorkerEncodeRequest): Promise<void> {
     await ensureWasm();
     session = new PdfSession(req.optionsJson);
     const totalPages = req.pages.length;
+    const detectedGrayscaleModes: string[] = [];
 
     for (let i = 0; i < totalPages; i += 1) {
       const page = req.pages[i];
@@ -134,6 +143,10 @@ async function handleEncodePages(req: WorkerEncodeRequest): Promise<void> {
       });
 
       session.add_page(rgba, width, height);
+      const detected = session.last_detected_grayscale_mode;
+      if (detected) {
+        detectedGrayscaleModes.push(detected);
+      }
     }
 
     const pageCount = session.page_count;
@@ -164,6 +177,7 @@ async function handleEncodePages(req: WorkerEncodeRequest): Promise<void> {
         byteLength: pdfBuffer.byteLength,
         pageCount,
         rawBitmapBytes,
+        detectedGrayscaleModes,
         elapsedMs: Math.round(performance.now() - startMs),
       },
       [pdfBuffer],
@@ -172,6 +186,96 @@ async function handleEncodePages(req: WorkerEncodeRequest): Promise<void> {
     if (session !== null) {
       try {
         session.free();
+      } catch {
+        // Ignore cleanup errors when unwinding after failure.
+      }
+    }
+    const { code, message } = extractErrorDetails(err);
+    postMessageTyped({
+      type: 'ERROR',
+      jobId: req.jobId,
+      code,
+      message,
+    });
+  }
+}
+
+async function handleEncodeWebpPages(req: WorkerEncodeWebpRequest): Promise<void> {
+  const startMs = performance.now();
+  let activeResult: WebpResult | null = null;
+
+  try {
+    await ensureWasm();
+    const totalPages = req.pages.length;
+    const encodedPages: WorkerWebpPageItem[] = [];
+    const transfers: Transferable[] = [];
+
+    for (let i = 0; i < totalPages; i += 1) {
+      const page = req.pages[i];
+      if (!page) {
+        continue;
+      }
+
+      postMessageTyped({
+        type: 'PROGRESS',
+        jobId: req.jobId,
+        stage: 'decoding',
+        pageIndex: i,
+        totalPages,
+        filename: page.filename,
+      });
+
+      const { rgba, width, height } = await decodeImageToPixels(page.blob);
+
+      postMessageTyped({
+        type: 'PROGRESS',
+        jobId: req.jobId,
+        stage: 'encoding',
+        pageIndex: i,
+        totalPages,
+        filename: page.filename,
+      });
+
+      activeResult = encode_lossless_webp(rgba, width, height, req.optionsJson);
+      const outWidth = activeResult.width;
+      const outHeight = activeResult.height;
+      const rawBytes = activeResult.raw_bytes;
+      const detectedGrayscaleMode = activeResult.detected_grayscale_mode ?? null;
+
+      const owned = activeResult;
+      activeResult = null;
+      const webpBytes = owned.into_bytes();
+
+      const webpBuffer =
+        webpBytes.byteOffset === 0 && webpBytes.byteLength === webpBytes.buffer.byteLength
+          ? (webpBytes.buffer as ArrayBuffer)
+          : (webpBytes.slice().buffer as ArrayBuffer);
+
+      transfers.push(webpBuffer);
+      encodedPages.push({
+        filename: page.filename,
+        webpBuffer,
+        byteLength: webpBuffer.byteLength,
+        width: outWidth,
+        height: outHeight,
+        rawBytes,
+        detectedGrayscaleMode,
+      });
+    }
+
+    postMessageTyped(
+      {
+        type: 'WEBP_DONE',
+        jobId: req.jobId,
+        pages: encodedPages,
+        elapsedMs: Math.round(performance.now() - startMs),
+      },
+      transfers,
+    );
+  } catch (err) {
+    if (activeResult !== null) {
+      try {
+        activeResult.free();
       } catch {
         // Ignore cleanup errors when unwinding after failure.
       }
@@ -226,6 +330,7 @@ async function handlePreviewPage(req: WorkerPreviewRequest): Promise<void> {
     const foregroundPixels = preview.foreground_pixels;
     const usedExactBinary = preview.used_exact_binary;
     const despeckledPixels = preview.despeckled_pixels;
+    const detectedGrayscaleMode = preview.detected_grayscale_mode ?? null;
 
     const ownedPreview = preview;
     preview = null;
@@ -247,6 +352,7 @@ async function handlePreviewPage(req: WorkerPreviewRequest): Promise<void> {
         foregroundPixels,
         usedExactBinary,
         despeckledPixels,
+        detectedGrayscaleMode,
         elapsedMs: Math.round(performance.now() - startMs),
       },
       [transferable],
@@ -280,6 +386,11 @@ workerScope.onmessage = (event: MessageEvent<WorkerInMessage>) => {
 
   if (req.type === 'ENCODE_PAGES') {
     void handleEncodePages(req);
+    return;
+  }
+
+  if (req.type === 'ENCODE_WEBP_PAGES') {
+    void handleEncodeWebpPages(req);
     return;
   }
 

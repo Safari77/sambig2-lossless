@@ -99,7 +99,8 @@
             <label class="field">
               <span>Grayscale Conversion (Before Upscaling)</span>
               <select id="opt-grayscale-mode">
-                <option value="bt709">BT.709 Luma (Default)</option>
+                <option value="bt709" selected>BT.709 Luma (Default)</option>
+                <option value="auto">Auto (Smart Detect)</option>
                 <option value="bt601">BT.601 Luma (Legacy JPEG)</option>
                 <option value="minChannel">Min Channel (Boost Colored Ink)</option>
                 <option value="maxChannel">Max Channel (Drop Highlighters)</option>
@@ -109,6 +110,7 @@
                 <option value="autoPca">Auto PCA (Isoluminant Contrast)</option>
               </select>
             </label>
+            <p id="grayscale-auto-detected" class="dcci-hint" hidden></p>
             <div class="field-row">
               <label class="field">
                 <span>Alpha Matte (0–255)</span>
@@ -287,6 +289,16 @@
         <button id="build-btn" type="button" class="btn btn-primary btn-full" disabled>
           Build PDF/A-2b (0 pages)
         </button>
+
+        <div class="webp-export-row">
+          <select id="opt-webp-mode" class="webp-mode-select" aria-label="Lossless WebP pixel content">
+            <option value="binarized" selected>WebP: Binarized (1-bit)</option>
+            <option value="grayscale">WebP: Grayscale (8-bit)</option>
+          </select>
+          <button id="build-webp-btn" type="button" class="btn btn-secondary webp-export-btn" disabled>
+            Save Lossless WebP (0 pages)
+          </button>
+        </div>
       </footer>
     </div>
 

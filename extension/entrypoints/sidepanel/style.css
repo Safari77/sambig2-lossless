@@ -623,6 +623,27 @@ body {
   gap: 8px;
 }
 
+.webp-export-row {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.webp-mode-select {
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+}
+
+.webp-export-btn {
+  padding: 8px 10px;
+  font-size: 12px;
+}
+
 .status-box {
   background: var(--surface);
   border: 1px solid var(--border);

@@ -70,6 +70,21 @@ export function buildSinglePdfFilename(sourceFilename: string): string {
   return `${stripImageExtension(sourceFilename)}.pdf`;
 }
 
+export function buildWebpFilename(sourceFilename: string): string {
+  return `${stripImageExtension(sourceFilename)}.webp`;
+}
+
+export function deduplicateWebpFilenames(sourceFilenames: string[]): string[] {
+  const counts = new Map<string, number>();
+  return sourceFilenames.map((source) => {
+    const stem = stripImageExtension(source);
+    const key = stem.toLowerCase();
+    const seen = counts.get(key) ?? 0;
+    counts.set(key, seen + 1);
+    return seen === 0 ? `${stem}.webp` : `${stem}-${seen + 1}.webp`;
+  });
+}
+
 export function buildMultiPdfFilename(pageCount: number, title?: string): string {
   const cleanTitle = title?.trim();
   if (cleanTitle) {

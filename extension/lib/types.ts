@@ -1,4 +1,5 @@
 export type GrayscaleMode =
+  | 'auto'
   | 'bt709'
   | 'bt601'
   | 'minChannel'
@@ -7,6 +8,7 @@ export type GrayscaleMode =
   | 'greenChannel'
   | 'blueChannel'
   | 'autoPca';
+export type WebpMode = 'binarized' | 'grayscale';
 export type BinarizeMode = 'auto' | 'wolfJolion' | 'threshold';
 export type EncodingMode = 'auto' | 'symbolText' | 'genericOnly';
 export type ResidualStrategy = 'auto' | 'genericRegion' | 'refinementRegion';
@@ -39,6 +41,7 @@ export interface EncoderSettings {
   dcciThreshold: number;
   dcciExponent: number;
   dcciZoomRatio: number;
+  webpMode: WebpMode;
   binarize: BinarizeMode;
   wolfWindowSize: number;
   wolfK: number;
@@ -63,6 +66,7 @@ export const DEFAULT_ENCODER_SETTINGS: EncoderSettings = {
   dcciThreshold: 1.15,
   dcciExponent: 5,
   dcciZoomRatio: 2,
+  webpMode: 'binarized',
   binarize: 'auto',
   wolfWindowSize: 15,
   wolfK: 0.5,
@@ -84,6 +88,7 @@ export function toWasmOptionsJson(settings: EncoderSettings): string {
     grayscaleMode: settings.grayscaleMode,
     alphaMatte: Math.min(255, Math.max(0, Math.round(settings.alphaMatte))),
     invert: settings.invert,
+    webpMode: settings.webpMode,
     binarize: settings.binarize,
     wolfWindowSize: Math.max(1, Math.round(settings.wolfWindowSize)),
     wolfK: Number.isFinite(settings.wolfK) ? settings.wolfK : 0.5,
@@ -135,6 +140,13 @@ export interface WorkerEncodeRequest {
   optionsJson: string;
 }
 
+export interface WorkerEncodeWebpRequest {
+  type: 'ENCODE_WEBP_PAGES';
+  jobId: string;
+  pages: EncodeInputPage[];
+  optionsJson: string;
+}
+
 export interface WorkerPreviewRequest {
   type: 'PREVIEW_PAGE';
   requestId: number;
@@ -149,6 +161,7 @@ export interface WorkerPreviewClearRequest {
 
 export type WorkerInMessage =
   | WorkerEncodeRequest
+  | WorkerEncodeWebpRequest
   | WorkerPreviewRequest
   | WorkerPreviewClearRequest;
 
@@ -170,6 +183,24 @@ export interface WorkerDoneMessage {
   byteLength: number;
   pageCount: number;
   rawBitmapBytes: number;
+  detectedGrayscaleModes: string[];
+  elapsedMs: number;
+}
+
+export interface WorkerWebpPageItem {
+  filename: string;
+  webpBuffer: ArrayBuffer;
+  byteLength: number;
+  width: number;
+  height: number;
+  rawBytes: number;
+  detectedGrayscaleMode: string | null;
+}
+
+export interface WorkerWebpDoneMessage {
+  type: 'WEBP_DONE';
+  jobId: string;
+  pages: WorkerWebpPageItem[];
   elapsedMs: number;
 }
 
@@ -190,6 +221,7 @@ export interface WorkerPreviewDoneMessage {
   foregroundPixels: number;
   usedExactBinary: boolean;
   despeckledPixels: number;
+  detectedGrayscaleMode: string | null;
   elapsedMs: number;
 }
 
@@ -203,6 +235,7 @@ export interface WorkerPreviewErrorMessage {
 export type WorkerOutMessage =
   | WorkerProgressMessage
   | WorkerDoneMessage
+  | WorkerWebpDoneMessage
   | WorkerErrorMessage
   | WorkerPreviewDoneMessage
   | WorkerPreviewErrorMessage;
@@ -215,13 +248,24 @@ export interface OffscreenEncodeRequest {
   settings: EncoderSettings;
 }
 
+export interface OffscreenEncodeWebpRequest {
+  target: 'offscreen';
+  type: 'OFFSCREEN_ENCODE_WEBP_JOB';
+  source: 'queue' | 'transient';
+  jobId: string;
+  settings: EncoderSettings;
+}
+
 export interface OffscreenRevokeRequest {
   target: 'offscreen';
   type: 'OFFSCREEN_REVOKE_URL';
   blobUrl: string;
 }
 
-export type OffscreenRequest = OffscreenEncodeRequest | OffscreenRevokeRequest;
+export type OffscreenRequest =
+  | OffscreenEncodeRequest
+  | OffscreenEncodeWebpRequest
+  | OffscreenRevokeRequest;
 
 export type OffscreenEncodeResponse =
   | {
@@ -230,6 +274,28 @@ export type OffscreenEncodeResponse =
       byteLength: number;
       pageCount: number;
       rawBitmapBytes: number;
+      elapsedMs: number;
+    }
+  | {
+      ok: false;
+      code: string;
+      message: string;
+    };
+
+export interface OffscreenWebpPageLink {
+  filename: string;
+  blobUrl: string;
+  byteLength: number;
+  width: number;
+  height: number;
+  rawBytes: number;
+  detectedGrayscaleMode: string | null;
+}
+
+export type OffscreenEncodeWebpResponse =
+  | {
+      ok: true;
+      pages: OffscreenWebpPageLink[];
       elapsedMs: number;
     }
   | {

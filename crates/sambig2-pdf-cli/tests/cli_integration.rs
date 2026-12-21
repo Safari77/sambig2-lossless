@@ -339,3 +339,93 @@ fn cli_dcci_upscales_2x_scales_wolf_window_and_rejects_other_zoom_ratios()
     let _ = std::fs::remove_file(&out_jb2);
     Ok(())
 }
+
+#[test]
+fn cli_webp_output_and_auto_grayscale_mode() -> Result<(), Box<dyn Error>> {
+    let bin = env!("CARGO_BIN_EXE_sambig2-lossless");
+    let pid = std::process::id();
+
+    // Isoluminant red-orange stroke on teal background triggers Auto -> auto-pca.
+    let (w, h) = (32u32, 24u32);
+    let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+    for y in 0..h {
+        for x in 0..w {
+            if (6..18).contains(&y) && (12..18).contains(&x) {
+                ppm.extend_from_slice(&[228, 114, 15]);
+            } else {
+                ppm.extend_from_slice(&[60, 150, 140]);
+            }
+        }
+    }
+
+    let in_ppm = tmp_path(&format!("jbig2_cli_webp_{pid}.ppm"));
+    let out_bin_webp = tmp_path(&format!("jbig2_cli_webp_bin_{pid}.webp"));
+    let out_gray_webp = tmp_path(&format!("jbig2_cli_webp_gray_{pid}.webp"));
+    let out_pdf = tmp_path(&format!("jbig2_cli_webp_err_{pid}.pdf"));
+    std::fs::write(&in_ppm, &ppm)?;
+
+    // 1. Default lossless WebP (binarized 1-bit) + --grayscale auto -v reports selected mode.
+    let bin_res = Command::new(bin)
+        .env("NO_COLOR", "1")
+        .arg(&in_ppm)
+        .arg("-o")
+        .arg(&out_bin_webp)
+        .arg("--grayscale")
+        .arg("auto")
+        .arg("--dcci")
+        .arg("-v")
+        .output()?;
+    assert!(
+        bin_res.status.success(),
+        "CLI lossless WebP (binarized) failed: {}",
+        String::from_utf8_lossy(&bin_res.stderr)
+    );
+    let stderr_bin = String::from_utf8_lossy(&bin_res.stderr);
+    assert!(
+        stderr_bin.contains("selected_mode=auto-pca"),
+        "expected info log reporting auto-detected mode, got: {stderr_bin}"
+    );
+    let bin_webp_bytes = std::fs::read(&out_bin_webp)?;
+    assert!(bin_webp_bytes.starts_with(b"RIFF"));
+    assert_eq!(bin_webp_bytes.get(8..16), Some(&b"WEBPVP8L"[..]));
+
+    // 2. Grayscale lossless WebP (--webp-mode grayscale) writes valid VP8L.
+    let gray_res = Command::new(bin)
+        .arg(&in_ppm)
+        .arg("-o")
+        .arg(&out_gray_webp)
+        .arg("--grayscale")
+        .arg("auto")
+        .arg("--webp-mode")
+        .arg("grayscale")
+        .output()?;
+    assert!(
+        gray_res.status.success(),
+        "CLI lossless WebP (grayscale) failed: {}",
+        String::from_utf8_lossy(&gray_res.stderr)
+    );
+    let gray_webp_bytes = std::fs::read(&out_gray_webp)?;
+    assert!(gray_webp_bytes.starts_with(b"RIFF"));
+    assert_eq!(gray_webp_bytes.get(8..16), Some(&b"WEBPVP8L"[..]));
+
+    // 3. Reject multiple inputs for --format webp.
+    let multi_res =
+        Command::new(bin).arg(&in_ppm).arg(&in_ppm).arg("-o").arg(&out_bin_webp).output()?;
+    assert!(!multi_res.status.success(), "multiple inputs must fail for WebP output");
+
+    // 4. Reject --webp-mode with non-WebP formats.
+    let mismatch_res = Command::new(bin)
+        .arg(&in_ppm)
+        .arg("-o")
+        .arg(&out_pdf)
+        .arg("--webp-mode")
+        .arg("grayscale")
+        .output()?;
+    assert!(!mismatch_res.status.success(), "--webp-mode must fail for PDF output");
+
+    let _ = std::fs::remove_file(&in_ppm);
+    let _ = std::fs::remove_file(&out_bin_webp);
+    let _ = std::fs::remove_file(&out_gray_webp);
+    let _ = std::fs::remove_file(&out_pdf);
+    Ok(())
+}

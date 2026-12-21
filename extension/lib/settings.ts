@@ -1,9 +1,15 @@
 import { browser } from 'wxt/browser';
-import { DEFAULT_ENCODER_SETTINGS, type EncoderSettings, type GrayscaleMode } from './types';
+import {
+  DEFAULT_ENCODER_SETTINGS,
+  type EncoderSettings,
+  type GrayscaleMode,
+  type WebpMode,
+} from './types';
 
 const SETTINGS_KEY = 'sambig2_encoder_settings_v2';
 
 const VALID_GRAYSCALE_MODES: ReadonlySet<GrayscaleMode> = new Set<GrayscaleMode>([
+  'auto',
   'bt709',
   'bt601',
   'minChannel',
@@ -46,6 +52,11 @@ export function sanitizeSettings(raw: unknown): EncoderSettings {
     typeof obj.dcciZoomRatio === 'number' && Math.round(obj.dcciZoomRatio) === 2
       ? 2
       : DEFAULT_ENCODER_SETTINGS.dcciZoomRatio;
+
+  const webpMode: WebpMode =
+    obj.webpMode === 'binarized' || obj.webpMode === 'grayscale'
+      ? obj.webpMode
+      : DEFAULT_ENCODER_SETTINGS.webpMode;
 
   const binarize =
     obj.binarize === 'auto' || obj.binarize === 'wolfJolion' || obj.binarize === 'threshold'
@@ -95,6 +106,7 @@ export function sanitizeSettings(raw: unknown): EncoderSettings {
     dcciThreshold,
     dcciExponent,
     dcciZoomRatio,
+    webpMode,
     binarize,
     wolfWindowSize,
     wolfK,

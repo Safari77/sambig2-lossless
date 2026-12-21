@@ -7,15 +7,21 @@ import {
   listQueue,
   putTransientJob,
 } from '../lib/db';
-import { encodeBlobsToPdf } from '../lib/encode-client';
+import { encodeBlobsToPdf, encodeBlobsToWebp } from '../lib/encode-client';
 import { dataUrlToBlob, fetchImageBlob } from '../lib/fetch-image';
-import { buildMultiPdfFilename, buildSinglePdfFilename } from '../lib/filename';
+import {
+  buildMultiPdfFilename,
+  buildSinglePdfFilename,
+  buildWebpFilename,
+} from '../lib/filename';
 import { loadSettings } from '../lib/settings';
 import type {
   BackgroundRuntimeMessage,
   EncoderSettings,
   OffscreenEncodeRequest,
   OffscreenEncodeResponse,
+  OffscreenEncodeWebpRequest,
+  OffscreenEncodeWebpResponse,
   OffscreenRevokeRequest,
   PickedImagePayload,
   TransientJobItem,
@@ -23,6 +29,7 @@ import type {
 
 const MENU_PARENT_ID = 'sambig2-parent';
 const MENU_SAVE_NOW_ID = 'sambig2-save-now';
+const MENU_SAVE_WEBP_NOW_ID = 'sambig2-save-webp-now';
 const MENU_ADD_QUEUE_ID = 'sambig2-add-queue';
 const MENU_BUILD_QUEUE_ID = 'sambig2-build-queue';
 const MENU_PICK_IMAGES_ID = 'sambig2-pick-images';
@@ -93,6 +100,13 @@ async function setupContextMenus(): Promise<void> {
     id: MENU_SAVE_NOW_ID,
     parentId: MENU_PARENT_ID,
     title: 'Save image as JBIG2 PDF',
+    contexts: ['image'],
+  });
+
+  browser.contextMenus.create({
+    id: MENU_SAVE_WEBP_NOW_ID,
+    parentId: MENU_PARENT_ID,
+    title: 'Save image as Lossless WebP',
     contexts: ['image'],
   });
 
@@ -313,6 +327,92 @@ async function runHeadlessEncodeAndDownload(params: {
   }
 }
 
+async function runHeadlessWebpEncodeAndDownload(params: {
+  item: TransientJobItem;
+  filename: string;
+  settings: EncoderSettings;
+}): Promise<void> {
+  const jobId = crypto.randomUUID();
+  const offscreen = getChromeOffscreen();
+  await putTransientJob(jobId, [params.item]);
+
+  try {
+    if (offscreen) {
+      activeOffscreenJobs += 1;
+      const blobUrlsToRevoke: string[] = [];
+      try {
+        await ensureOffscreenDocument(offscreen);
+        const req: OffscreenEncodeWebpRequest = {
+          target: 'offscreen',
+          type: 'OFFSCREEN_ENCODE_WEBP_JOB',
+          source: 'transient',
+          jobId,
+          settings: params.settings,
+        };
+        const response = (await browser.runtime.sendMessage(req)) as
+          | OffscreenEncodeWebpResponse
+          | undefined;
+
+        if (!response || !response.ok || response.pages.length === 0) {
+          throw new Error(
+            response && !response.ok
+              ? response.message
+              : 'Offscreen WebP encoding failed without output.',
+          );
+        }
+
+        for (const page of response.pages) {
+          blobUrlsToRevoke.push(page.blobUrl);
+        }
+        const first = response.pages[0];
+        if (!first) {
+          throw new Error('Offscreen WebP encoding produced zero pages.');
+        }
+        const downloadId = await browser.downloads.download({
+          url: first.blobUrl,
+          filename: params.filename,
+          saveAs: false,
+        });
+        await waitForDownloadSettlement(downloadId);
+      } finally {
+        for (const blobUrl of blobUrlsToRevoke) {
+          const revokeReq: OffscreenRevokeRequest = {
+            target: 'offscreen',
+            type: 'OFFSCREEN_REVOKE_URL',
+            blobUrl,
+          };
+          await browser.runtime.sendMessage(revokeReq).catch(() => undefined);
+        }
+        activeOffscreenJobs = Math.max(0, activeOffscreenJobs - 1);
+        if (activeOffscreenJobs === 0) {
+          await offscreen.closeDocument().catch(() => undefined);
+        }
+      }
+    } else {
+      const result = await encodeBlobsToWebp([params.item], params.settings);
+      const first = result.pages[0];
+      if (!first) {
+        throw new Error('WebP encoding produced zero pages.');
+      }
+      const blobUrl = URL.createObjectURL(
+        new Blob([first.webpBuffer], { type: 'image/webp' }),
+      );
+      try {
+        const downloadId = await browser.downloads.download({
+          url: blobUrl,
+          filename: params.filename,
+          saveAs: false,
+        });
+        await waitForDownloadSettlement(downloadId);
+      } finally {
+        URL.revokeObjectURL(blobUrl);
+      }
+    }
+  } finally {
+    await deleteTransientJob(jobId).catch(() => undefined);
+  }
+}
+
 async function resolvePickedItems(payloads: PickedImagePayload[]): Promise<
   Array<{ blob: Blob; filename: string; sourceUrl: string }>
 > {
@@ -396,6 +496,20 @@ export default defineBackground({
               filename: buildSinglePdfFilename(fetched.filename),
               settings,
               clearQueueOnSuccess: false,
+            });
+            return;
+          }
+
+          if (info.menuItemId === MENU_SAVE_WEBP_NOW_ID) {
+            if (!info.srcUrl) {
+              throw new Error('No image URL available for clicked element.');
+            }
+            const fetched = await fetchImageBlob(info.srcUrl);
+            const settings = await loadSettings();
+            await runHeadlessWebpEncodeAndDownload({
+              item: { blob: fetched.blob, filename: fetched.filename },
+              filename: buildWebpFilename(fetched.filename),
+              settings,
             });
             return;
           }

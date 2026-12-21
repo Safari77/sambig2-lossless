@@ -1,9 +1,10 @@
 //! WebAssembly bindings (`wasm-bindgen`) for the `sambig2-pdf-core` lossless JBIG2 PDF/A-2b encoder.
 //!
-//! Designed to run inside a single-threaded Dedicated Web Worker. Image decoding, EXIF orientation
-//! normalization, and alpha flattening onto white are performed in the browser via
-//! `createImageBitmap(..., { imageOrientation: 'from-image' })` and `OffscreenCanvas`, so this
-//! crate bundles zero image format decoders.
+//! Designed to run inside a single-threaded Dedicated Web Worker. Image decoding and EXIF
+//! orientation normalization are performed in the browser via
+//! `createImageBitmap(..., { imageOrientation: 'from-image' })` and `OffscreenCanvas`, while
+//! alpha compositing, grayscale conversion, optional 2x DCCI upscaling, binarization, JBIG2
+//! PDF/A-2b encoding, and lossless WebP (`VP8L`) encoding execute in WebAssembly.
 
 #![deny(unsafe_code)]
 
@@ -12,6 +13,7 @@ use std::{borrow::Cow, error::Error, fmt};
 use sambig2_pdf_core::{
     BitImage, ConnectedComponentsConfig, DcciParams, EncoderConfig, EncodingMode, GrayscaleMode,
     GrayscaleOptions, PdfMetadata, PdfTimestamp, ResidualStrategy, WolfJolionConfig,
+    detect_grayscale_options, encode_bitimage_lossless_webp, encode_luma_lossless_webp,
     encode_pdf_document_with_metadata, fixed_threshold_binarize, remove_small_components,
     rgba_to_grayscale, try_convert_already_binary_luma, upscale_dcci_2x_with_params,
     wolf_jolion_binarize,
@@ -82,6 +84,8 @@ impl From<ResidualStrategyOption> for ResidualStrategy {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum GrayscaleModeOption {
+    /// Automatically detect the best grayscale mode per image while respecting `alphaMatte` and `invert`.
+    Auto,
     /// ITU-R BT.709 perceptual luma matching sRGB / browser Canvas primaries.
     #[default]
     Bt709,
@@ -101,19 +105,31 @@ pub enum GrayscaleModeOption {
     AutoPca,
 }
 
-impl From<GrayscaleModeOption> for GrayscaleMode {
-    fn from(mode: GrayscaleModeOption) -> Self {
-        match mode {
-            GrayscaleModeOption::Bt709 => Self::Bt709,
-            GrayscaleModeOption::Bt601 => Self::Bt601,
-            GrayscaleModeOption::MinChannel => Self::MinChannel,
-            GrayscaleModeOption::MaxChannel => Self::MaxChannel,
-            GrayscaleModeOption::RedChannel => Self::RedChannel,
-            GrayscaleModeOption::GreenChannel => Self::GreenChannel,
-            GrayscaleModeOption::BlueChannel => Self::BlueChannel,
-            GrayscaleModeOption::AutoPca => Self::AutoPca,
+impl GrayscaleModeOption {
+    const fn to_explicit_mode(self) -> Option<GrayscaleMode> {
+        match self {
+            Self::Auto => None,
+            Self::Bt709 => Some(GrayscaleMode::Bt709),
+            Self::Bt601 => Some(GrayscaleMode::Bt601),
+            Self::MinChannel => Some(GrayscaleMode::MinChannel),
+            Self::MaxChannel => Some(GrayscaleMode::MaxChannel),
+            Self::RedChannel => Some(GrayscaleMode::RedChannel),
+            Self::GreenChannel => Some(GrayscaleMode::GreenChannel),
+            Self::BlueChannel => Some(GrayscaleMode::BlueChannel),
+            Self::AutoPca => Some(GrayscaleMode::AutoPca),
         }
     }
+}
+
+/// Pixel representation saved when exporting lossless WebP.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WebpModeOption {
+    /// Encode the final binarized 1-bit monochrome bitmap (after optional DCCI and despeckle).
+    #[default]
+    Binarized,
+    /// Encode the pre-binarization 8-bit grayscale buffer (after grayscale conversion and optional DCCI).
+    Grayscale,
 }
 
 const fn default_dcci_threshold() -> f32 {
@@ -186,6 +202,8 @@ pub struct SessionOptions {
     pub invert: bool,
     /// Optional 2x DCCI grayscale upscaling configuration applied prior to binarization.
     pub dcci: Option<DcciOptions>,
+    /// Pixel stage saved by [`encode_lossless_webp`] (`"binarized"` or `"grayscale"`).
+    pub webp_mode: WebpModeOption,
     /// Binarization mode (`"auto"`, `"wolfJolion"`, or `"threshold"`).
     pub binarize: BinarizeMode,
     /// Wolf-Jolion adaptive window size in pixels (default `15`).
@@ -230,6 +248,7 @@ impl Default for SessionOptions {
             alpha_matte: default_alpha_matte(),
             invert: false,
             dcci: None,
+            webp_mode: WebpModeOption::Binarized,
             binarize: BinarizeMode::Auto,
             wolf_window_size: default_wolf_window_size(),
             wolf_k: default_wolf_k(),
@@ -272,6 +291,8 @@ pub enum SessionError {
     },
     /// Binarization of a page failed.
     BinarizationFailed(String),
+    /// Lossless WebP encoding of a page failed.
+    WebpEncodingFailed(String),
     /// Attempted to finish a PDF session without adding any pages.
     EmptySession,
 }
@@ -285,6 +306,7 @@ impl SessionError {
             Self::InvalidDimensions { .. } => "INVALID_DIMENSIONS",
             Self::InvalidPixelBuffer { .. } => "INVALID_PIXEL_BUFFER",
             Self::BinarizationFailed(_) => "BINARIZATION_FAILED",
+            Self::WebpEncodingFailed(_) => "WEBP_ENCODING_FAILED",
             Self::EmptySession => "EMPTY_SESSION",
         }
     }
@@ -302,6 +324,7 @@ impl fmt::Display for SessionError {
                 "invalid pixel buffer length {actual}: expected {expected_luma} (8-bit luma) or {expected_rgba} (RGBA)"
             ),
             Self::BinarizationFailed(msg) => write!(f, "failed to binarize page: {msg}"),
+            Self::WebpEncodingFailed(msg) => write!(f, "failed to encode lossless WebP: {msg}"),
             Self::EmptySession => f.write_str("cannot build PDF with zero pages"),
         }
     }
@@ -318,13 +341,41 @@ pub struct BinarizeOutcome {
     pub used_exact_binary: bool,
     /// Total 4-connected foreground pixels removed by despeckling (`0` when disabled or none removed).
     pub despeckled_pixels: u64,
+    /// Resolved [`GrayscaleMode`] when `grayscaleMode == "auto"` was active, or `None` otherwise.
+    pub detected_grayscale_mode: Option<GrayscaleMode>,
+}
+
+/// Result of encoding a single raw pixel buffer to lossless WebP via [`SessionCore::encode_webp_pixels`].
+#[derive(Debug)]
+pub struct WebpOutcome {
+    /// Complete lossless WebP (`VP8L`) file bytes.
+    pub bytes: Vec<u8>,
+    /// Output image width in pixels.
+    pub width: u32,
+    /// Output image height in pixels.
+    pub height: u32,
+    /// Uncompressed reference byte count (`BitImage` packed bytes or 8-bit grayscale bytes).
+    pub raw_bytes: usize,
+    /// Resolved [`GrayscaleMode`] when `grayscaleMode == "auto"` was active, or `None` otherwise.
+    pub detected_grayscale_mode: Option<GrayscaleMode>,
+}
+
+struct PreparedGrayscale<'a> {
+    luma: Cow<'a, [u8]>,
+    width: u32,
+    height: u32,
+    effective_wolf: WolfJolionConfig,
+    detected_grayscale_mode: Option<GrayscaleMode>,
 }
 
 /// Pure-Rust streaming PDF encoding state shared between unit tests and [`PdfSession`].
 #[derive(Debug)]
 pub struct SessionCore {
-    grayscale_options: GrayscaleOptions,
+    grayscale_mode: GrayscaleModeOption,
+    alpha_matte: u8,
+    invert: bool,
     dcci: Option<DcciParams>,
+    webp_mode: WebpModeOption,
     binarize: BinarizeMode,
     wolf_config: WolfJolionConfig,
     threshold: u8,
@@ -337,6 +388,7 @@ pub struct SessionCore {
     creation_date: Option<PdfTimestamp>,
     pages: Vec<BitImage>,
     raw_bitmap_bytes: usize,
+    last_detected_grayscale_mode: Option<GrayscaleMode>,
 }
 
 impl SessionCore {
@@ -371,11 +423,6 @@ impl SessionCore {
             None => None,
         };
 
-        let grayscale_options = GrayscaleOptions::new()
-            .with_mode(opts.grayscale_mode.into())
-            .with_alpha_matte(opts.alpha_matte)
-            .with_invert(opts.invert);
-
         let creation_date = match opts.creation_date.as_deref() {
             Some(raw) if !raw.trim().is_empty() => Some(
                 raw.parse::<PdfTimestamp>()
@@ -404,8 +451,11 @@ impl SessionCore {
         };
 
         Ok(Self {
-            grayscale_options,
+            grayscale_mode: opts.grayscale_mode,
+            alpha_matte: opts.alpha_matte,
+            invert: opts.invert,
             dcci,
+            webp_mode: opts.webp_mode,
             binarize: opts.binarize,
             wolf_config,
             threshold: opts.threshold,
@@ -418,6 +468,7 @@ impl SessionCore {
             creation_date,
             pages: Vec::new(),
             raw_bitmap_bytes: 0,
+            last_detected_grayscale_mode: None,
         })
     }
 
@@ -433,8 +484,100 @@ impl SessionCore {
         self.raw_bitmap_bytes
     }
 
-    /// Validates dimensions, converts RGBA input onto a white background if needed, binarizes
-    /// into a 1-bit [`BitImage`], and applies optional small-component despeckling.
+    /// Returns the auto-detected [`GrayscaleMode`] from the most recently added page
+    /// when `grayscaleMode == "auto"`, or `None` otherwise.
+    #[must_use]
+    pub const fn last_detected_grayscale_mode(&self) -> Option<GrayscaleMode> {
+        self.last_detected_grayscale_mode
+    }
+
+    fn prepare_grayscale_pixels<'a>(
+        &self,
+        pixels: &'a [u8],
+        width: u32,
+        height: u32,
+    ) -> Result<PreparedGrayscale<'a>, SessionError> {
+        if width == 0 || height == 0 {
+            return Err(SessionError::InvalidDimensions { width, height });
+        }
+        let pixel_count = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or(SessionError::InvalidDimensions { width, height })?;
+        let rgba_len =
+            pixel_count.checked_mul(4).ok_or(SessionError::InvalidDimensions { width, height })?;
+
+        let (luma, detected_grayscale_mode): (Cow<'a, [u8]>, Option<GrayscaleMode>) =
+            if pixels.len() == pixel_count {
+                let detected = if self.grayscale_mode == GrayscaleModeOption::Auto {
+                    Some(GrayscaleMode::Bt709)
+                } else {
+                    None
+                };
+                if self.invert {
+                    (Cow::Owned(pixels.iter().map(|&y| y ^ 0xFF).collect()), detected)
+                } else {
+                    (Cow::Borrowed(pixels), detected)
+                }
+            } else if pixels.len() == rgba_len {
+                let (resolved_mode, detected) = match self.grayscale_mode.to_explicit_mode() {
+                    Some(mode) => (mode, None),
+                    None => {
+                        let auto =
+                            detect_grayscale_options(pixels, width as usize, height as usize)
+                                .map_err(|err| SessionError::BinarizationFailed(err.to_string()))?;
+                        (auto.mode, Some(auto.mode))
+                    }
+                };
+                let gray_opts = GrayscaleOptions::new()
+                    .with_mode(resolved_mode)
+                    .with_alpha_matte(self.alpha_matte)
+                    .with_invert(self.invert);
+                let converted = rgba_to_grayscale(pixels, gray_opts)
+                    .map_err(|err| SessionError::BinarizationFailed(err.to_string()))?;
+                (Cow::Owned(converted), detected)
+            } else {
+                return Err(SessionError::InvalidPixelBuffer {
+                    expected_luma: pixel_count,
+                    expected_rgba: rgba_len,
+                    actual: pixels.len(),
+                });
+            };
+
+        if let Some(dcci) = self.dcci {
+            let up_w = width
+                .checked_mul(dcci.zoom_ratio)
+                .ok_or(SessionError::InvalidDimensions { width, height })?;
+            let up_h = height
+                .checked_mul(dcci.zoom_ratio)
+                .ok_or(SessionError::InvalidDimensions { width, height })?;
+            let upscaled =
+                upscale_dcci_2x_with_params(&luma, width as usize, height as usize, dcci)
+                    .map_err(|err| SessionError::BinarizationFailed(err.to_string()))?;
+            let scaled_wolf = WolfJolionConfig::new(
+                dcci.scaled_wolf_window_size(self.wolf_config.window_size),
+                self.wolf_config.k,
+            )
+            .map_err(|err| SessionError::BinarizationFailed(err.to_string()))?;
+            Ok(PreparedGrayscale {
+                luma: Cow::Owned(upscaled),
+                width: up_w,
+                height: up_h,
+                effective_wolf: scaled_wolf,
+                detected_grayscale_mode,
+            })
+        } else {
+            Ok(PreparedGrayscale {
+                luma,
+                width,
+                height,
+                effective_wolf: self.wolf_config,
+                detected_grayscale_mode,
+            })
+        }
+    }
+
+    /// Validates dimensions, converts RGBA input to grayscale (with optional auto-detection and
+    /// 2x DCCI upscaling), binarizes into a 1-bit [`BitImage`], and applies optional despeckling.
     ///
     /// # Errors
     ///
@@ -446,54 +589,13 @@ impl SessionCore {
         width: u32,
         height: u32,
     ) -> Result<BinarizeOutcome, SessionError> {
-        if width == 0 || height == 0 {
-            return Err(SessionError::InvalidDimensions { width, height });
-        }
-        let pixel_count = (width as usize)
-            .checked_mul(height as usize)
-            .ok_or(SessionError::InvalidDimensions { width, height })?;
-        let rgba_len =
-            pixel_count.checked_mul(4).ok_or(SessionError::InvalidDimensions { width, height })?;
-
-        let luma: Cow<'_, [u8]> = if pixels.len() == pixel_count {
-            if self.grayscale_options.invert {
-                Cow::Owned(pixels.iter().map(|&y| y ^ 0xFF).collect())
-            } else {
-                Cow::Borrowed(pixels)
-            }
-        } else if pixels.len() == rgba_len {
-            let converted = rgba_to_grayscale(pixels, self.grayscale_options)
-                .map_err(|err| SessionError::BinarizationFailed(err.to_string()))?;
-            Cow::Owned(converted)
-        } else {
-            return Err(SessionError::InvalidPixelBuffer {
-                expected_luma: pixel_count,
-                expected_rgba: rgba_len,
-                actual: pixels.len(),
-            });
-        };
-
-        let (mut bit_img, used_exact_binary) = if let Some(dcci) = self.dcci {
-            let up_w = width
-                .checked_mul(dcci.zoom_ratio)
-                .ok_or(SessionError::InvalidDimensions { width, height })?;
-            let up_h = height
-                .checked_mul(dcci.zoom_ratio)
-                .ok_or(SessionError::InvalidDimensions { width, height })?;
-            let upscaled =
-                upscale_dcci_2x_with_params(&luma, width as usize, height as usize, dcci)
-                    .map_err(|err| SessionError::BinarizationFailed(err.to_string()))?;
-            drop(luma);
-
-            let scaled_wolf = WolfJolionConfig::new(
-                dcci.scaled_wolf_window_size(self.wolf_config.window_size),
-                self.wolf_config.k,
-            )
-            .map_err(|err| SessionError::BinarizationFailed(err.to_string()))?;
-            self.binarize_luma_with_info(&upscaled, up_w, up_h, &scaled_wolf)?
-        } else {
-            self.binarize_luma_with_info(&luma, width, height, &self.wolf_config)?
-        };
+        let prepared = self.prepare_grayscale_pixels(pixels, width, height)?;
+        let (mut bit_img, used_exact_binary) = self.binarize_luma_with_info(
+            &prepared.luma,
+            prepared.width,
+            prepared.height,
+            &prepared.effective_wolf,
+        )?;
 
         let despeckled_pixels = match self.despeckle_area {
             Some(area) if area > 1 => {
@@ -502,7 +604,54 @@ impl SessionCore {
             _ => 0,
         };
 
-        Ok(BinarizeOutcome { bitmap: bit_img, used_exact_binary, despeckled_pixels })
+        Ok(BinarizeOutcome {
+            bitmap: bit_img,
+            used_exact_binary,
+            despeckled_pixels,
+            detected_grayscale_mode: prepared.detected_grayscale_mode,
+        })
+    }
+
+    /// Encodes a single raw pixel buffer (`width * height` luma or `width * height * 4` RGBA)
+    /// into a lossless WebP (`VP8L`) image using `webp_mode` (`binarized` or `grayscale`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError`] on invalid dimensions/buffer length, binarization error,
+    /// or lossless WebP encoding failure.
+    pub fn encode_webp_pixels(
+        &self,
+        pixels: &[u8],
+        width: u32,
+        height: u32,
+    ) -> Result<WebpOutcome, SessionError> {
+        match self.webp_mode {
+            WebpModeOption::Grayscale => {
+                let prepared = self.prepare_grayscale_pixels(pixels, width, height)?;
+                let bytes =
+                    encode_luma_lossless_webp(&prepared.luma, prepared.width, prepared.height)
+                        .map_err(|err| SessionError::WebpEncodingFailed(err.to_string()))?;
+                Ok(WebpOutcome {
+                    bytes,
+                    width: prepared.width,
+                    height: prepared.height,
+                    raw_bytes: prepared.luma.len(),
+                    detected_grayscale_mode: prepared.detected_grayscale_mode,
+                })
+            }
+            WebpModeOption::Binarized => {
+                let outcome = self.binarize_pixels(pixels, width, height)?;
+                let bytes = encode_bitimage_lossless_webp(&outcome.bitmap)
+                    .map_err(|err| SessionError::WebpEncodingFailed(err.to_string()))?;
+                Ok(WebpOutcome {
+                    bytes,
+                    width: outcome.bitmap.width(),
+                    height: outcome.bitmap.height(),
+                    raw_bytes: outcome.bitmap.as_bytes().len(),
+                    detected_grayscale_mode: outcome.detected_grayscale_mode,
+                })
+            }
+        }
     }
 
     /// Binarizes raw upright `pixels` (`width * height` 8-bit luma or `width * height * 4` RGBA)
@@ -514,6 +663,7 @@ impl SessionCore {
     /// luma or RGBA byte counts, or binarization fails.
     pub fn add_page(&mut self, pixels: &[u8], width: u32, height: u32) -> Result<(), SessionError> {
         let outcome = self.binarize_pixels(pixels, width, height)?;
+        self.last_detected_grayscale_mode = outcome.detected_grayscale_mode;
         self.raw_bitmap_bytes =
             self.raw_bitmap_bytes.saturating_add(outcome.bitmap.as_bytes().len());
         self.pages.push(outcome.bitmap);
@@ -638,6 +788,14 @@ impl PdfSession {
         u32::try_from(self.core.raw_bitmap_bytes()).unwrap_or(u32::MAX)
     }
 
+    /// Returns the camelCase grayscale mode selected by `grayscaleMode == "auto"` for the
+    /// most recently added page, or `undefined` when an explicit grayscale mode was configured.
+    #[must_use]
+    #[wasm_bindgen(getter)]
+    pub fn last_detected_grayscale_mode(&self) -> Option<String> {
+        self.core.last_detected_grayscale_mode().map(|m| m.as_camel_case().to_owned())
+    }
+
     /// Accepts upright decoded raw pixels (`width * height` 8-bit grayscale luma or
     /// `width * height * 4` RGBA) from the browser, immediately binarizes the page to 1-bit,
     /// and drops the temporary buffer.
@@ -668,6 +826,7 @@ pub struct PreviewBitmap {
     foreground_pixels: u32,
     used_exact_binary: bool,
     despeckled_pixels: u32,
+    detected_grayscale_mode: Option<GrayscaleMode>,
 }
 
 #[wasm_bindgen]
@@ -714,10 +873,64 @@ impl PreviewBitmap {
         self.despeckled_pixels
     }
 
+    /// Returns the camelCase grayscale mode selected when `grayscaleMode == "auto"`, or `undefined`.
+    #[must_use]
+    #[wasm_bindgen(getter)]
+    pub fn detected_grayscale_mode(&self) -> Option<String> {
+        self.detected_grayscale_mode.map(|m| m.as_camel_case().to_owned())
+    }
+
     /// Consumes this preview bitmap and returns its packed MSB-first 1-bit rows (`1` = black, `0` = white).
     #[must_use]
     pub fn into_packed_bits(self) -> Vec<u8> {
         self.bitmap.as_bytes().to_vec()
+    }
+}
+
+/// Lossless WebP (`VP8L`) image and diagnostics returned by [`encode_lossless_webp`].
+#[wasm_bindgen]
+pub struct WebpResult {
+    bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+    raw_bytes: u32,
+    detected_grayscale_mode: Option<GrayscaleMode>,
+}
+
+#[wasm_bindgen]
+impl WebpResult {
+    /// Returns the encoded WebP image width in pixels.
+    #[must_use]
+    #[wasm_bindgen(getter)]
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Returns the encoded WebP image height in pixels.
+    #[must_use]
+    #[wasm_bindgen(getter)]
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Returns the uncompressed reference byte size (`BitImage` packed bytes or 8-bit grayscale bytes).
+    #[must_use]
+    #[wasm_bindgen(getter)]
+    pub fn raw_bytes(&self) -> u32 {
+        self.raw_bytes
+    }
+
+    /// Returns the camelCase grayscale mode selected when `grayscaleMode == "auto"`, or `undefined`.
+    #[must_use]
+    #[wasm_bindgen(getter)]
+    pub fn detected_grayscale_mode(&self) -> Option<String> {
+        self.detected_grayscale_mode.map(|m| m.as_camel_case().to_owned())
+    }
+
+    /// Consumes this result and returns the complete lossless WebP (`VP8L`) file bytes.
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.bytes
     }
 }
 
@@ -745,6 +958,34 @@ pub fn preview_binarize(
         foreground_pixels,
         used_exact_binary: outcome.used_exact_binary,
         despeckled_pixels,
+        detected_grayscale_mode: outcome.detected_grayscale_mode,
+    })
+}
+
+/// Encodes a single raw pixel buffer (`width * height` 8-bit luma or `width * height * 4` RGBA)
+/// into a lossless WebP (`VP8L`) image using [`SessionOptions`] (`webpMode`: `"binarized"` or `"grayscale"`).
+///
+/// # Errors
+///
+/// Rejects with a JS `Error` carrying `.code` (`INVALID_OPTIONS`, `INVALID_DIMENSIONS`,
+/// `INVALID_PIXEL_BUFFER`, `BINARIZATION_FAILED`, or `WEBP_ENCODING_FAILED`) on invalid input.
+#[wasm_bindgen]
+pub fn encode_lossless_webp(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    options_json: Option<String>,
+) -> Result<WebpResult, JsValue> {
+    let session =
+        SessionCore::from_options_json(options_json.as_deref()).map_err(|e| to_js_error(&e))?;
+    let outcome = session.encode_webp_pixels(pixels, width, height).map_err(|e| to_js_error(&e))?;
+    let raw_bytes = u32::try_from(outcome.raw_bytes).unwrap_or(u32::MAX);
+    Ok(WebpResult {
+        bytes: outcome.bytes,
+        width: outcome.width,
+        height: outcome.height,
+        raw_bytes,
+        detected_grayscale_mode: outcome.detected_grayscale_mode,
     })
 }
 
@@ -1054,6 +1295,72 @@ mod tests {
         assert_eq!(inv_out.bitmap.pixel(1, 0), 0);
         assert_eq!(inv_out.bitmap.pixel(0, 1), 0);
         assert_eq!(inv_out.bitmap.pixel(1, 1), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn auto_grayscale_reports_detected_mode_and_encodes_lossless_webp() -> Result<(), SessionError>
+    {
+        let (w, h) = (32u32, 24u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                if (6..18).contains(&y) && (12..18).contains(&x) {
+                    rgba.extend_from_slice(&[228, 114, 15, 255]);
+                } else {
+                    rgba.extend_from_slice(&[60, 150, 140, 255]);
+                }
+            }
+        }
+
+        // Auto grayscale detects AutoPca while respecting user alphaMatte/invert.
+        let bin_sess = SessionCore::from_options_json(Some(
+            r#"{"grayscaleMode":"auto","dcci":{},"webpMode":"binarized"}"#,
+        ))?;
+        let bin_webp = bin_sess.encode_webp_pixels(&rgba, w, h)?;
+        assert_eq!(bin_webp.width, w * 2);
+        assert_eq!(bin_webp.height, h * 2);
+        assert_eq!(
+            bin_webp.detected_grayscale_mode,
+            Some(sambig2_pdf_core::GrayscaleMode::AutoPca)
+        );
+        assert!(bin_webp.bytes.starts_with(b"RIFF"));
+        assert_eq!(bin_webp.bytes.get(8..16), Some(&b"WEBPVP8L"[..]));
+
+        // Grayscale lossless WebP skips binarization.
+        let gray_sess = SessionCore::from_options_json(Some(
+            r#"{"grayscaleMode":"auto","webpMode":"grayscale"}"#,
+        ))?;
+        let gray_webp = gray_sess.encode_webp_pixels(&rgba, w, h)?;
+        assert_eq!(gray_webp.width, w);
+        assert_eq!(gray_webp.height, h);
+        assert_eq!(gray_webp.raw_bytes, (w * h) as usize);
+        assert_eq!(
+            gray_webp.detected_grayscale_mode,
+            Some(sambig2_pdf_core::GrayscaleMode::AutoPca)
+        );
+        assert!(gray_webp.bytes.starts_with(b"RIFF"));
+        assert_eq!(gray_webp.bytes.get(8..16), Some(&b"WEBPVP8L"[..]));
+
+        // Dark-mode input under Auto selects MaxChannel while respecting invert=false.
+        let mut dark = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                if (4..20).contains(&y) && (x == 8 || x == 16 || x == 24) {
+                    dark.extend_from_slice(&[210, 210, 215, 255]);
+                } else {
+                    dark.extend_from_slice(&[24, 26, 32, 255]);
+                }
+            }
+        }
+        let mut pdf_sess = SessionCore::from_options_json(Some(
+            r#"{"grayscaleMode":"auto","invert":false,"alphaMatte":255}"#,
+        ))?;
+        pdf_sess.add_page(&dark, w, h)?;
+        assert_eq!(
+            pdf_sess.last_detected_grayscale_mode(),
+            Some(sambig2_pdf_core::GrayscaleMode::MaxChannel)
+        );
         Ok(())
     }
 }

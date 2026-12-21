@@ -1,8 +1,18 @@
 import { getTransientJob, listQueue } from '../../lib/db';
-import { EncodeWorkerError, encodeBlobsToPdf } from '../../lib/encode-client';
-import type { OffscreenEncodeResponse, OffscreenRequest } from '../../lib/types';
+import {
+  EncodeWorkerError,
+  encodeBlobsToPdf,
+  encodeBlobsToWebp,
+} from '../../lib/encode-client';
+import type {
+  OffscreenEncodeResponse,
+  OffscreenEncodeWebpResponse,
+  OffscreenRequest,
+} from '../../lib/types';
 
-async function handleOffscreenRequest(msg: OffscreenRequest): Promise<OffscreenEncodeResponse | { ok: true }> {
+async function handleOffscreenRequest(
+  msg: OffscreenRequest,
+): Promise<OffscreenEncodeResponse | OffscreenEncodeWebpResponse | { ok: true }> {
   if (msg.type === 'OFFSCREEN_REVOKE_URL') {
     URL.revokeObjectURL(msg.blobUrl);
     return { ok: true };
@@ -18,7 +28,29 @@ async function handleOffscreenRequest(msg: OffscreenRequest): Promise<OffscreenE
       return {
         ok: false,
         code: 'EMPTY_SESSION',
-        message: 'No images found for PDF encoding.',
+        message: 'No images found for encoding.',
+      };
+    }
+
+    if (msg.type === 'OFFSCREEN_ENCODE_WEBP_JOB') {
+      const result = await encodeBlobsToWebp(pages, msg.settings);
+      const links = result.pages.map((page) => {
+        const blob = new Blob([page.webpBuffer], { type: 'image/webp' });
+        const blobUrl = URL.createObjectURL(blob);
+        return {
+          filename: page.filename,
+          blobUrl,
+          byteLength: page.byteLength,
+          width: page.width,
+          height: page.height,
+          rawBytes: page.rawBytes,
+          detectedGrayscaleMode: page.detectedGrayscaleMode,
+        };
+      });
+      return {
+        ok: true,
+        pages: links,
+        elapsedMs: result.elapsedMs,
       };
     }
 
