@@ -2,6 +2,10 @@
 # Updates extension/package.json in lockstep with Cargo.toml [workspace.package].version
 # during `cargo release` without invoking any external shell or Node hooks.
 #
+# Disable per-crate tagging by default; crates/sambig2-pdf-cli/Cargo.toml emits a single
+# unified SemVer tag (`v{{version}}`) for the entire workspace.
+tag = false
+
 # Paths in `pre-release-replacements` are resolved relative to each crate directory
 # (`crates/*`), so `../../extension/package.json` resolves to the repo's extension manifest.
 pre-release-replacements = [

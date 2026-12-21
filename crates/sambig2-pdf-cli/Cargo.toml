@@ -19,5 +19,10 @@ tempfile = "3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
+[package.metadata.release]
+tag = true
+tag-name = "v{{version}}"
+tag-message = "Release v{{version}}"
+
 [lints]
 workspace = true
