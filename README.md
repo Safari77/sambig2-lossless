@@ -261,3 +261,6 @@ Run the full pre-release verification pipeline (formatting, Clippy, `cargo-deny`
 ## License
 
 Licensed under the **GNU General Public License v3.0 only** (`GPL-3.0-only`).
+
+## Screenshot
+![Firefox screenshot](firefox.webp)
