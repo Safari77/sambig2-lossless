@@ -320,10 +320,42 @@ body {
   margin-bottom: 8px;
 }
 
+.preview-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .preview-busy {
   font-size: 11px;
   font-weight: 600;
   color: var(--accent);
+}
+
+.preview-pin-btn {
+  padding: 2px 8px;
+  font-size: 11px;
+}
+
+.preview-pin-btn[aria-pressed='true'] {
+  background: var(--accent);
+  color: #ffffff;
+  border-color: var(--accent);
+}
+
+.preview-panel.pinned[open] {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  box-shadow: 0 6px 18px rgba(15, 23, 42, 0.16);
+}
+
+.preview-panel.pinned .preview-viewport {
+  max-height: min(35vh, 220px);
+}
+
+.preview-panel.pinned .preview-canvas {
+  max-height: calc(min(35vh, 220px) - 14px);
 }
 
 .preview-body {
@@ -535,6 +567,14 @@ body {
   .preview-canvas {
     max-height: 464px;
   }
+
+  .preview-panel.pinned .preview-viewport {
+    max-height: min(40vh, 320px);
+  }
+
+  .preview-panel.pinned .preview-canvas {
+    max-height: calc(min(40vh, 320px) - 14px);
+  }
 }
 
 .settings-grid {
@@ -680,6 +720,29 @@ body {
   border-radius: 8px;
   padding: 8px;
   font-size: 12px;
+}
+
+.result-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.result-download-link {
+  display: inline-flex;
+  align-items: center;
+  padding: 5px 10px;
+  border-radius: 6px;
+  background: var(--accent);
+  color: #ffffff;
+  text-decoration: none;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.result-download-link:hover {
+  background: var(--accent-hover);
 }
 
 .error-box {

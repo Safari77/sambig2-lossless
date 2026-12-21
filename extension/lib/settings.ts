@@ -8,6 +8,9 @@ import {
 
 const SETTINGS_KEY = 'sambig2_encoder_settings_v2';
 
+export const WOLF_WINDOW_MIN = 3;
+export const WOLF_WINDOW_MAX = 1001;
+
 const VALID_GRAYSCALE_MODES: ReadonlySet<GrayscaleMode> = new Set<GrayscaleMode>([
   'auto',
   'bt709',
@@ -75,7 +78,7 @@ export function sanitizeSettings(raw: unknown): EncoderSettings {
 
   const wolfWindowSize =
     typeof obj.wolfWindowSize === 'number' && Number.isFinite(obj.wolfWindowSize)
-      ? Math.max(3, Math.min(255, Math.round(obj.wolfWindowSize)))
+      ? Math.max(WOLF_WINDOW_MIN, Math.min(WOLF_WINDOW_MAX, Math.round(obj.wolfWindowSize)))
       : DEFAULT_ENCODER_SETTINGS.wolfWindowSize;
 
   const wolfK =

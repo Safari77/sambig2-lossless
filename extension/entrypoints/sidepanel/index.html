@@ -53,7 +53,18 @@
       <details id="preview-panel" class="panel preview-panel" open>
         <summary class="panel-header settings-summary">
           <h2>Binarization Preview</h2>
-          <span id="preview-busy" class="preview-busy" hidden>Updating...</span>
+          <div class="preview-header-actions">
+            <span id="preview-busy" class="preview-busy" hidden>Updating...</span>
+            <button
+              id="preview-pin-btn"
+              type="button"
+              class="btn btn-secondary preview-pin-btn"
+              aria-pressed="false"
+              title="Pin preview to top while scrolling settings"
+            >
+              Pin
+            </button>
+          </div>
         </summary>
         <div class="preview-body">
           <div id="preview-empty" class="empty-state">
@@ -186,8 +197,8 @@
               <div class="field">
                 <label for="opt-wolf-window">Window Size</label>
                 <div class="slider-control">
-                  <input id="opt-wolf-window-range" type="range" min="3" max="101" step="2" value="15" aria-label="Wolf-Jolion window size slider" />
-                  <input id="opt-wolf-window" type="number" min="3" max="255" step="2" value="15" />
+                  <input id="opt-wolf-window-range" type="range" min="0" max="200" step="1" value="25" aria-label="Wolf-Jolion window size slider" />
+                  <input id="opt-wolf-window" type="number" min="3" max="1001" step="2" value="15" />
                 </div>
               </div>
               <div class="field">

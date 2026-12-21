@@ -319,3 +319,7 @@ export type BackgroundRuntimeMessage =
       action: 'queue' | 'build';
       items: PickedImagePayload[];
     };
+
+export type PickerStartResponse =
+  | { ok: true }
+  | { ok: false; message: string };

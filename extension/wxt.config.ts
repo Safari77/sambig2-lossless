@@ -96,6 +96,15 @@ export default defineConfig({
     };
   },
   hooks: {
+    'build:before': () => {
+      const wasmPkgPath = new URL('./src/wasm/package.json', import.meta.url);
+      const wasmPkg = JSON.parse(fs.readFileSync(wasmPkgPath, 'utf8')) as { version?: unknown };
+      if (wasmPkg.version !== PACKAGE_VERSION) {
+        throw new Error(
+          `Stale Wasm package in extension/src/wasm (version ${String(wasmPkg.version)}, expected ${PACKAGE_VERSION}). Run \`wasm-pack build crates/sambig2-pdf-wasm --target web --profile wasm-release --no-opt --no-gitignore --out-dir ../../extension/src/wasm\` first.`,
+        );
+      }
+    },
     'build:publicAssets': (wxt, files) => {
       if (wxt.config.browser === 'firefox') {
         return;

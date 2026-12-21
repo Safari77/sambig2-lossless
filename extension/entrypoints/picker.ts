@@ -106,8 +106,12 @@ export default defineUnlistedScript(() => {
       left: 50%;
       transform: translateX(-50%);
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
+      justify-content: center;
       gap: 10px;
+      max-width: calc(100vw - 16px);
+      box-sizing: border-box;
       padding: 10px 14px;
       border-radius: 12px;
       background: #0f172a;

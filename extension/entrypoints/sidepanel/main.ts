@@ -15,13 +15,20 @@ import {
   formatBytes,
 } from '../../lib/filename';
 import { PreviewClient } from '../../lib/preview-client';
-import { loadSettings, sanitizeSettings, saveSettings } from '../../lib/settings';
+import {
+  WOLF_WINDOW_MAX,
+  WOLF_WINDOW_MIN,
+  loadSettings,
+  sanitizeSettings,
+  saveSettings,
+} from '../../lib/settings';
 import type {
   BackgroundRuntimeMessage,
   BinarizeMode,
   EncoderSettings,
   EncodingMode,
   GrayscaleMode,
+  PickerStartResponse,
   QueueItem,
   ResidualStrategy,
   WebpMode,
@@ -89,6 +96,7 @@ const optAuthor = mustEl<HTMLInputElement>('opt-author');
 
 const previewPanel = mustEl<HTMLDetailsElement>('preview-panel');
 const previewBusy = mustEl<HTMLSpanElement>('preview-busy');
+const previewPinBtn = mustEl<HTMLButtonElement>('preview-pin-btn');
 const previewEmpty = mustEl<HTMLDivElement>('preview-empty');
 const previewContent = mustEl<HTMLDivElement>('preview-content');
 const previewPageSelect = mustEl<HTMLSelectElement>('preview-page-select');
@@ -111,9 +119,17 @@ const resultBox = mustEl<HTMLDivElement>('result-box');
 const errorBox = mustEl<HTMLDivElement>('error-box');
 
 const thumbUrls = new Map<string, string>();
+const activeExportBlobUrls: string[] = [];
 const previewClient = new PreviewClient();
+const narrowViewportQuery = window.matchMedia('(max-width: 760px)');
+const WOLF_SLIDER_MAX = 200;
 
 type PreviewViewMode = 'binarized' | 'split' | 'original';
+
+interface ExportDownloadLink {
+  blobUrl: string;
+  filename: string;
+}
 
 let queueItems: QueueItem[] = [];
 let currentSettings: EncoderSettings = { ...DEFAULT_ENCODER_SETTINGS };
@@ -121,6 +137,9 @@ let isBusy = false;
 let busyKind: 'pdf' | 'webp' | null = null;
 let draggedId: string | null = null;
 let lastPreviewDetectedGrayscale: string | null = null;
+let isAndroidPlatformCached: boolean | null = null;
+let previewPinUserOverride: boolean | null = null;
+let isPreviewPinned = narrowViewportQuery.matches;
 
 let selectedPreviewId: string | null = null;
 let previewViewMode: PreviewViewMode = 'binarized';
@@ -138,6 +157,96 @@ function clampNumber(val: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, val));
 }
 
+function sliderPosToWolfWindow(pos: number): number {
+  const u = clampNumber(pos, 0, WOLF_SLIDER_MAX) / WOLF_SLIDER_MAX;
+  const curved = 0.08 * u + 0.92 * u * u * u;
+  const raw = Math.round(WOLF_WINDOW_MIN + (WOLF_WINDOW_MAX - WOLF_WINDOW_MIN) * curved);
+  const odd = raw % 2 === 0 ? raw + 1 : raw;
+  return clampNumber(odd, WOLF_WINDOW_MIN, WOLF_WINDOW_MAX);
+}
+
+function wolfWindowToSliderPos(windowSize: number): number {
+  const target = clampNumber(Math.round(windowSize), WOLF_WINDOW_MIN, WOLF_WINDOW_MAX);
+  let lo = 0;
+  let hi = WOLF_SLIDER_MAX;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (sliderPosToWolfWindow(mid) < target) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  if (
+    lo > 0 &&
+    Math.abs(sliderPosToWolfWindow(lo - 1) - target) <=
+      Math.abs(sliderPosToWolfWindow(lo) - target)
+  ) {
+    return lo - 1;
+  }
+  return lo;
+}
+
+async function isAndroidPlatform(): Promise<boolean> {
+  if (isAndroidPlatformCached !== null) {
+    return isAndroidPlatformCached;
+  }
+  try {
+    const runtimeAny = browser.runtime as unknown as {
+      getPlatformInfo?: () => Promise<{ os?: string }>;
+    };
+    if (typeof runtimeAny.getPlatformInfo === 'function') {
+      const info = await runtimeAny.getPlatformInfo();
+      isAndroidPlatformCached = info?.os === 'android';
+      return isAndroidPlatformCached;
+    }
+  } catch {
+    // Fall back to user-agent detection when getPlatformInfo is unavailable.
+  }
+  isAndroidPlatformCached = /Android/i.test(navigator.userAgent);
+  return isAndroidPlatformCached;
+}
+
+function revokeActiveExportUrls(): void {
+  for (const url of activeExportBlobUrls) {
+    URL.revokeObjectURL(url);
+  }
+  activeExportBlobUrls.length = 0;
+}
+
+function updatePreviewPinUi(): void {
+  previewPanel.classList.toggle('pinned', isPreviewPinned);
+  previewPinBtn.setAttribute('aria-pressed', String(isPreviewPinned));
+  previewPinBtn.textContent = isPreviewPinned ? 'Pinned' : 'Pin';
+  previewPinBtn.title = isPreviewPinned
+    ? 'Unpin preview from top of screen'
+    : 'Pin preview to top while scrolling settings';
+}
+
+function renderExportResult(summary: string, links: ExportDownloadLink[]): void {
+  resultBox.replaceChildren();
+  const summaryEl = document.createElement('div');
+  summaryEl.textContent = summary;
+  resultBox.append(summaryEl);
+
+  if (links.length > 0) {
+    const linksRow = document.createElement('div');
+    linksRow.className = 'result-links';
+    for (const item of links) {
+      const anchor = document.createElement('a');
+      anchor.className = 'result-download-link';
+      anchor.href = item.blobUrl;
+      anchor.download = item.filename;
+      anchor.rel = 'noopener';
+      anchor.textContent = `Download ${item.filename}`;
+      linksRow.append(anchor);
+    }
+    resultBox.append(linksRow);
+  }
+
+  resultBox.hidden = false;
+}
+
 function closePreviewBitmaps(): void {
   if (previewBinBitmap !== null) {
     previewBinBitmap.close();
@@ -153,6 +262,7 @@ function closePreviewBitmaps(): void {
 
 function cleanupUiResources(): void {
   revokeAllThumbs();
+  revokeActiveExportUrls();
   if (previewDebounceTimer !== null) {
     clearTimeout(previewDebounceTimer);
     previewDebounceTimer = null;
@@ -476,7 +586,11 @@ function updateControlStates(): void {
   dcciFields.hidden = !dcciOn;
   dcciPresets.hidden = !dcciOn;
   if (dcciOn) {
-    const baseWin = clampNumber(Math.round(Number(optWolfWindow.value) || 15), 3, 255);
+    const baseWin = clampNumber(
+      Math.round(Number(optWolfWindow.value) || 15),
+      WOLF_WINDOW_MIN,
+      WOLF_WINDOW_MAX,
+    );
     const zoom = Math.max(2, Math.round(Number(optDcciZoom.value) || 2));
     const scaled = scaledWolfWindowSize(baseWin, zoom);
     dcciWolfHint.textContent = `Wolf-Jolion window auto-scales from ${baseWin}×${baseWin} to ${scaled}×${scaled} at ${zoom}×.`;
@@ -530,7 +644,7 @@ function applySettingsToForm(settings: EncoderSettings): void {
   optWebpMode.value = settings.webpMode;
   optBinarize.value = settings.binarize;
   optWolfWindow.value = String(settings.wolfWindowSize);
-  optWolfWindowRange.value = String(clampNumber(settings.wolfWindowSize, 3, 101));
+  optWolfWindowRange.value = String(wolfWindowToSliderPos(settings.wolfWindowSize));
   optWolfK.value = String(settings.wolfK);
   optWolfKRange.value = String(clampNumber(settings.wolfK, -0.5, 1.0));
   optThreshold.value = String(settings.threshold);
@@ -866,39 +980,75 @@ function renderProgress(progress: WorkerProgressMessage, targetLabel = 'JBIG2 PD
   progressBar.style.width = `${pct}%`;
 }
 
-function downloadBlobAndRevoke(blob: Blob, filename: string): Promise<void> {
+function triggerAnchorDownload(blobUrl: string, filename: string): void {
+  const link = document.createElement('a');
+  link.href = blobUrl;
+  link.download = filename;
+  link.rel = 'noopener';
+  link.style.display = 'none';
+  document.body.append(link);
+  link.click();
+  link.remove();
+}
+
+async function downloadBlobAndRevoke(
+  blob: Blob,
+  filename: string,
+): Promise<ExportDownloadLink | null> {
+  const android = await isAndroidPlatform();
+  const downloadsApi = android
+    ? null
+    : (browser as unknown as { downloads?: typeof browser.downloads }).downloads;
+
+  if (!downloadsApi || typeof downloadsApi.download !== 'function') {
+    // Use application/octet-stream so Firefox for Android downloads the file
+    // directly instead of opening it inline in the built-in PDF/image viewer.
+    const downloadBlob = new Blob([blob], { type: 'application/octet-stream' });
+    const blobUrl = URL.createObjectURL(downloadBlob);
+    activeExportBlobUrls.push(blobUrl);
+    triggerAnchorDownload(blobUrl, filename);
+    return { blobUrl, filename };
+  }
+
   const blobUrl = URL.createObjectURL(blob);
-  return browser.downloads
-    .download({
+
+  try {
+    const downloadId = await downloadsApi.download({
       url: blobUrl,
       filename,
       saveAs: false,
-    })
-    .then((downloadId) => {
-      const listener = (delta: { id: number; state?: { current?: string } }) => {
-        if (delta.id !== downloadId) return;
-        const state = delta.state?.current;
-        if (state === 'complete' || state === 'interrupted') {
-          browser.downloads.onChanged.removeListener(listener);
-          URL.revokeObjectURL(blobUrl);
-        }
-      };
-      browser.downloads.onChanged.addListener(listener);
+    });
+    if (typeof downloadsApi.onChanged?.addListener !== 'function') {
       setTimeout(() => {
-        browser.downloads.onChanged.removeListener(listener);
         URL.revokeObjectURL(blobUrl);
       }, 60_000);
-    })
-    .catch((err) => {
+      return null;
+    }
+    const listener = (delta: { id: number; state?: { current?: string } }) => {
+      if (delta.id !== downloadId) return;
+      const state = delta.state?.current;
+      if (state === 'complete' || state === 'interrupted') {
+        downloadsApi.onChanged.removeListener(listener);
+        URL.revokeObjectURL(blobUrl);
+      }
+    };
+    downloadsApi.onChanged.addListener(listener);
+    setTimeout(() => {
+      downloadsApi.onChanged.removeListener(listener);
       URL.revokeObjectURL(blobUrl);
-      throw err;
-    });
+    }, 60_000);
+    return null;
+  } catch (err) {
+    URL.revokeObjectURL(blobUrl);
+    throw err;
+  }
 }
 
 async function handleBuildPdf(): Promise<void> {
   if (isBusy || queueItems.length === 0) return;
   isBusy = true;
   busyKind = 'pdf';
+  revokeActiveExportUrls();
   errorBox.hidden = true;
   resultBox.hidden = true;
   statusBox.hidden = false;
@@ -928,10 +1078,11 @@ async function handleBuildPdf(): Promise<void> {
         ? buildSinglePdfFilename(first.filename)
         : buildMultiPdfFilename(queueItems.length, currentSettings.title);
 
-    await downloadBlobAndRevoke(
+    const downloadLink = await downloadBlobAndRevoke(
       new Blob([result.pdfBuffer], { type: 'application/pdf' }),
       filename,
     );
+    statusText.textContent = 'Done';
 
     const ratio =
       result.byteLength > 0 && result.rawBitmapBytes > 0
@@ -939,10 +1090,12 @@ async function handleBuildPdf(): Promise<void> {
         : 'compressed';
     const autoPart = summarizeDetectedModes(result.detectedGrayscaleModes);
 
-    resultBox.hidden = false;
-    resultBox.textContent = `Built ${filename} (${result.pageCount} ${
-      result.pageCount === 1 ? 'page' : 'pages'
-    }, ${formatBytes(result.byteLength)}, ${ratio} in ${result.elapsedMs} ms${autoPart}).`;
+    renderExportResult(
+      `Built ${filename} (${result.pageCount} ${
+        result.pageCount === 1 ? 'page' : 'pages'
+      }, ${formatBytes(result.byteLength)}, ${ratio} in ${result.elapsedMs} ms${autoPart}).`,
+      downloadLink ? [downloadLink] : [],
+    );
 
     if (currentSettings.clearQueueAfterExport) {
       await clearQueue();
@@ -963,6 +1116,7 @@ async function handleSaveWebp(): Promise<void> {
   if (isBusy || queueItems.length === 0) return;
   isBusy = true;
   busyKind = 'webp';
+  revokeActiveExportUrls();
   errorBox.hidden = true;
   resultBox.hidden = true;
   statusBox.hidden = false;
@@ -989,6 +1143,7 @@ async function handleSaveWebp(): Promise<void> {
     const filenames = deduplicateWebpFilenames(result.pages.map((p) => p.filename));
     let totalBytes = 0;
     const detectedModes: string[] = [];
+    const downloadLinks: ExportDownloadLink[] = [];
 
     for (let i = 0; i < result.pages.length; i += 1) {
       const page = result.pages[i];
@@ -1000,8 +1155,15 @@ async function handleSaveWebp(): Promise<void> {
       if (page.detectedGrayscaleMode) {
         detectedModes.push(page.detectedGrayscaleMode);
       }
-      await downloadBlobAndRevoke(new Blob([page.webpBuffer], { type: 'image/webp' }), outName);
+      const link = await downloadBlobAndRevoke(
+        new Blob([page.webpBuffer], { type: 'image/webp' }),
+        outName,
+      );
+      if (link) {
+        downloadLinks.push(link);
+      }
     }
+    statusText.textContent = 'Done';
 
     const modeLabel = currentSettings.webpMode === 'grayscale' ? '8-bit grayscale' : '1-bit binarized';
     const autoPart = summarizeDetectedModes(detectedModes);
@@ -1010,10 +1172,12 @@ async function handleSaveWebp(): Promise<void> {
         ? (filenames[0] ?? 'image.webp')
         : `${result.pages.length} .webp files`;
 
-    resultBox.hidden = false;
-    resultBox.textContent = `Saved ${savedLabel} (${modeLabel}, ${formatBytes(
-      totalBytes,
-    )} in ${result.elapsedMs} ms${autoPart}).`;
+    renderExportResult(
+      `Saved ${savedLabel} (${modeLabel}, ${formatBytes(
+        totalBytes,
+      )} in ${result.elapsedMs} ms${autoPart}).`,
+      downloadLinks,
+    );
 
     if (currentSettings.clearQueueAfterExport) {
       await clearQueue();
@@ -1054,9 +1218,29 @@ function updateSplitFromPointer(clientX: number): void {
 }
 
 async function init(): Promise<void> {
+  void isAndroidPlatform();
   currentSettings = await loadSettings();
   applySettingsToForm(currentSettings);
   updatePreviewToolbarUi();
+  updatePreviewPinUi();
+
+  previewPinBtn.addEventListener('click', (event) => {
+    event.preventDefault();
+    event.stopPropagation();
+    isPreviewPinned = !isPreviewPinned;
+    previewPinUserOverride = isPreviewPinned;
+    if (isPreviewPinned && !previewPanel.open) {
+      previewPanel.open = true;
+    }
+    updatePreviewPinUi();
+  });
+
+  narrowViewportQuery.addEventListener('change', (event) => {
+    if (previewPinUserOverride === null) {
+      isPreviewPinned = event.matches;
+      updatePreviewPinUi();
+    }
+  });
 
   browseBtn.addEventListener('click', () => fileInput.click());
   dropzone.addEventListener('click', (event) => {
@@ -1098,9 +1282,21 @@ async function init(): Promise<void> {
   });
 
   pickPageBtn.addEventListener('click', () => {
-    void browser.runtime.sendMessage({
-      type: 'PICKER_START',
-    } satisfies BackgroundRuntimeMessage);
+    errorBox.hidden = true;
+    void (async () => {
+      try {
+        const res = (await browser.runtime.sendMessage({
+          type: 'PICKER_START',
+        } satisfies BackgroundRuntimeMessage)) as PickerStartResponse | undefined;
+        if (res && !res.ok) {
+          errorBox.hidden = false;
+          errorBox.textContent = res.message;
+        }
+      } catch (err) {
+        errorBox.hidden = false;
+        errorBox.textContent = err instanceof Error ? err.message : String(err);
+      }
+    })();
   });
 
   clearBtn.addEventListener('click', () => {
@@ -1241,19 +1437,19 @@ async function init(): Promise<void> {
   });
 
   optWolfWindowRange.addEventListener('input', () => {
-    optWolfWindow.value = optWolfWindowRange.value;
+    optWolfWindow.value = String(sliderPosToWolfWindow(Number(optWolfWindowRange.value)));
     updateControlStates();
     schedulePreview(120);
   });
   optWolfWindowRange.addEventListener('change', () => {
-    optWolfWindow.value = optWolfWindowRange.value;
+    optWolfWindow.value = String(sliderPosToWolfWindow(Number(optWolfWindowRange.value)));
     void persistFormSettings();
     schedulePreview(0);
   });
   optWolfWindow.addEventListener('input', () => {
     const parsed = Number(optWolfWindow.value);
     if (Number.isFinite(parsed)) {
-      optWolfWindowRange.value = String(clampNumber(Math.round(parsed), 3, 101));
+      optWolfWindowRange.value = String(wolfWindowToSliderPos(parsed));
     }
     updateControlStates();
     schedulePreview(120);
@@ -1301,7 +1497,7 @@ async function init(): Promise<void> {
 
   optWolfReset.addEventListener('click', () => {
     optWolfWindow.value = String(DEFAULT_ENCODER_SETTINGS.wolfWindowSize);
-    optWolfWindowRange.value = String(clampNumber(DEFAULT_ENCODER_SETTINGS.wolfWindowSize, 3, 101));
+    optWolfWindowRange.value = String(wolfWindowToSliderPos(DEFAULT_ENCODER_SETTINGS.wolfWindowSize));
     optWolfK.value = String(DEFAULT_ENCODER_SETTINGS.wolfK);
     optWolfKRange.value = String(clampNumber(DEFAULT_ENCODER_SETTINGS.wolfK, -0.5, 1.0));
     void persistFormSettings();
