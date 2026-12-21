@@ -39,6 +39,7 @@ wasm-pack build crates/sambig2-pdf-wasm --target web --profile wasm-release --no
 ./scripts/bwrap-pnpm.sh run build
 ./scripts/bwrap-pnpm.sh run build:firefox
 ./scripts/bwrap-pnpm.sh dlx web-ext lint --source-dir=.output/firefox-mv3 --warnings-as-errors
+./scripts/bwrap-pnpm.sh dlx web-ext build --source-dir=.output/firefox-mv3 --artifacts-dir=.output/artifacts --overwrite-dest
 
 # --- MV3 manifest & static Wasm/worker asset assertions ---
 node -e '
