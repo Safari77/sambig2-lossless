@@ -1,6 +1,13 @@
-# sambig2-lossless
+<div align="center">
+  <img src="extension/public/icons/icon.svg" alt="sambig2-lossless logo" width="180" height="180" />
 
-A clean-room, pure-Rust lossless **JBIG2** (ITU-T T.88 / ISO/IEC 14492) encoder and **PDF/A-2b** (ISO 19005-2) writer with `#![forbid(unsafe_code)]`, about 33% faster than `jbig2enc`.
+  <h1>sambig2-lossless</h1>
+
+  <p>
+    A clean-room, pure-Rust lossless <strong>JBIG2</strong> (ITU-T T.88 / ISO/IEC 14492) encoder and
+    <strong>PDF/A-2b</strong> (ISO 19005-2) writer with <code>#![forbid(unsafe_code)]</code>, about 33% faster than <code>jbig2enc</code>.
+  </p>
+</div>
 
 `sambig2-lossless` compresses bi-level (1-bit) document images into standalone `.jb2` files, split PDF `/JBIG2Decode` + `/JBIG2Globals` streams, or self-contained archival PDF/A-2b documents while guaranteeing **100% bit-identical reconstruction** of every 1-bit page bitmap.
 

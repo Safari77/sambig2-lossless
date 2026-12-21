@@ -1,4 +1,12 @@
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import { defineConfig } from 'wxt';
+
+const CHROME_ICON_SIZES = [16, 32, 48, 128] as const;
+// User stylesheets in librsvg require `!important` to override author `<style>` rules.
+const CHROME_ICON_HALO_CSS =
+  '.outer-halo { stroke: #ffffff !important; stroke-opacity: 0.35 !important; }\n';
 
 export default defineConfig({
   manifest: ({ browser }) => {
@@ -10,18 +18,30 @@ export default defineConfig({
       description:
         'Convert web and local images into archival lossless JBIG2 PDF/A-2b documents locally in WebAssembly.',
       version: '0.1.0',
-      icons: {
-        16: 'icons/icon-16.png',
-        32: 'icons/icon-32.png',
-        48: 'icons/icon-48.png',
-        128: 'icons/icon-128.png',
-      },
+      icons: isFirefox
+        ? {
+            16: 'icons/icon.svg',
+            32: 'icons/icon.svg',
+            48: 'icons/icon.svg',
+            128: 'icons/icon.svg',
+          }
+        : {
+            16: 'icons/icon-16.png',
+            32: 'icons/icon-32.png',
+            48: 'icons/icon-48.png',
+            128: 'icons/icon-128.png',
+          },
       action: {
         default_title: 'Open sambig2 JBIG2 PDF Queue',
-        default_icon: {
-          16: 'icons/icon-16.png',
-          32: 'icons/icon-32.png',
-        },
+        default_icon: isFirefox
+          ? {
+              16: 'icons/icon.svg',
+              32: 'icons/icon.svg',
+            }
+          : {
+              16: 'icons/icon-16.png',
+              32: 'icons/icon-32.png',
+            },
       },
       content_security_policy: {
         extension_pages: "script-src 'self' 'wasm-unsafe-eval'",
@@ -41,8 +61,8 @@ export default defineConfig({
               default_panel: 'sidepanel.html',
               default_title: 'sambig2 JBIG2 PDF',
               default_icon: {
-                16: 'icons/icon-16.png',
-                32: 'icons/icon-32.png',
+                16: 'icons/icon.svg',
+                32: 'icons/icon.svg',
               },
               open_at_install: false,
             },
@@ -67,10 +87,63 @@ export default defineConfig({
     };
   },
   hooks: {
+    'build:publicAssets': (wxt, files) => {
+      if (wxt.config.browser === 'firefox') {
+        return;
+      }
+
+      const svgPath = path.join(wxt.config.publicDir, 'icons', 'icon.svg');
+      const outDir = path.join(wxt.config.wxtDir, 'chrome-icons');
+      const cssPath = path.join(outDir, 'halo.css');
+      fs.mkdirSync(outDir, { recursive: true });
+      fs.writeFileSync(cssPath, CHROME_ICON_HALO_CSS, 'utf8');
+
+      for (const size of CHROME_ICON_SIZES) {
+        const pngPath = path.join(outDir, `icon-${size}.png`);
+        try {
+          execFileSync(
+            'rsvg-convert',
+            ['-w', String(size), '-h', String(size), '-s', cssPath, '-o', pngPath, svgPath],
+            { stdio: 'pipe' },
+          );
+        } catch (err) {
+          const code =
+            typeof err === 'object' && err !== null && 'code' in err
+              ? String((err as { code?: unknown }).code)
+              : '';
+          if (code === 'ENOENT') {
+            throw new Error(
+              'Chrome MV3 builds require `rsvg-convert` (librsvg) on PATH to rasterize public/icons/icon.svg into PNG manifest icons.',
+            );
+          }
+          throw err;
+        }
+        files.push({
+          absoluteSrc: pngPath,
+          relativeDest: `icons/icon-${size}.png`,
+        });
+      }
+    },
     'build:manifestGenerated': (wxt, manifest) => {
       const record = manifest as Record<string, unknown>;
       if (wxt.config.browser === 'firefox') {
         delete record.side_panel;
+        const sidebarAction =
+          typeof record.sidebar_action === 'object' && record.sidebar_action !== null
+            ? (record.sidebar_action as Record<string, unknown>)
+            : {};
+        // WXT regenerates `sidebar_action` from the `sidepanel` entrypoint after merging
+        // `manifest`, so re-apply Firefox icon/title/open_at_install fields here.
+        record.sidebar_action = {
+          ...sidebarAction,
+          default_panel: 'sidepanel.html',
+          default_title: 'sambig2 JBIG2 PDF',
+          default_icon: {
+            16: 'icons/icon.svg',
+            32: 'icons/icon.svg',
+          },
+          open_at_install: false,
+        };
       } else {
         delete record.sidebar_action;
         delete record.browser_specific_settings;

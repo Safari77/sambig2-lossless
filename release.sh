@@ -75,6 +75,44 @@ node -e '
   assert.equal(firefoxManifest.permissions.includes("sidePanel"), false, "Firefox leaked sidePanel permission");
   assert.equal(firefoxManifest.permissions.includes("offscreen"), false, "Firefox leaked offscreen permission");
 
+  assert.deepEqual(firefoxManifest.icons, {
+    16: "icons/icon.svg",
+    32: "icons/icon.svg",
+    48: "icons/icon.svg",
+    128: "icons/icon.svg",
+  });
+  assert.deepEqual(firefoxManifest.action?.default_icon, {
+    16: "icons/icon.svg",
+    32: "icons/icon.svg",
+  });
+  assert.deepEqual(firefoxManifest.sidebar_action?.default_icon, {
+    16: "icons/icon.svg",
+    32: "icons/icon.svg",
+  });
+  const firefoxIcons = fs.readdirSync(path.join(firefoxDir, "icons"));
+  assert.ok(firefoxIcons.includes("icon.svg"), "Firefox missing icons/icon.svg");
+  assert.equal(firefoxIcons.some((f) => f.endsWith(".png")), false, "Firefox unexpectedly ships .png icons");
+
+  assert.deepEqual(chromeManifest.icons, {
+    16: "icons/icon-16.png",
+    32: "icons/icon-32.png",
+    48: "icons/icon-48.png",
+    128: "icons/icon-128.png",
+  });
+  assert.deepEqual(chromeManifest.action?.default_icon, {
+    16: "icons/icon-16.png",
+    32: "icons/icon-32.png",
+  });
+  assert.ok(fs.existsSync(path.join(chromeDir, "icons", "icon.svg")), "Chrome missing icons/icon.svg for sidepanel");
+  const pngSig = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  for (const size of [16, 32, 48, 128]) {
+    const iconBuf = fs.readFileSync(path.join(chromeDir, "icons", `icon-${size}.png`));
+    assert.ok(iconBuf.length >= 24 && iconBuf.subarray(0, 8).equals(pngSig), `Chrome icon-${size}.png invalid PNG`);
+    assert.equal(iconBuf.subarray(12, 16).toString("ascii"), "IHDR", `Chrome icon-${size}.png missing IHDR`);
+    assert.equal(iconBuf.readUInt32BE(16), size, `Chrome icon-${size}.png width mismatch`);
+    assert.equal(iconBuf.readUInt32BE(20), size, `Chrome icon-${size}.png height mismatch`);
+  }
+
   for (const [label, dir] of [["chrome-mv3", chromeDir], ["firefox-mv3", firefoxDir]]) {
     const assetsDir = path.join(dir, "assets");
     const assets = fs.readdirSync(assetsDir);
