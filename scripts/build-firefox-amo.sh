@@ -13,7 +13,7 @@ EXT_DIR="$REPO_ROOT/extension"
 # Pinned toolchain versions matching .github/workflows/firefox-amo-reproducible.yml and AMO_BUILD.md.
 PINNED_RUST_VERSION="1.100.1"
 PINNED_WASM_PACK_VERSION="0.15.1"
-PINNED_PNPM_VERSION="12.29.0"
+PINNED_PNPM_VERSION="12.30.1"
 
 export TZ="UTC"
 export LC_ALL="C.UTF-8"
