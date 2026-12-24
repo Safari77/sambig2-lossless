@@ -256,13 +256,36 @@ impl BitImage {
     }
 
     /// Returns the mutable packed byte slice for row `y`, or `None` if `y >= height`.
+    ///
+    /// Callers inside this crate must preserve zeroed trailing padding bits beyond `width`.
     #[inline]
-    pub fn row_mut(&mut self, y: u32) -> Option<&mut [u8]> {
+    pub(crate) fn row_mut(&mut self, y: u32) -> Option<&mut [u8]> {
         if y >= self.height {
             return None;
         }
         let start = (y as usize) * self.stride;
         self.data.get_mut(start..start + self.stride)
+    }
+
+    /// Invokes `f` with the mutable packed byte slice for row `y` and clears any unused
+    /// trailing padding bits in that row's final byte before returning.
+    ///
+    /// Returns `None` if `y >= height`.
+    #[inline]
+    pub fn with_row_mut<R>(&mut self, y: u32, f: impl FnOnce(&mut [u8]) -> R) -> Option<R> {
+        if y >= self.height {
+            return None;
+        }
+        let start = (y as usize) * self.stride;
+        let row = self.data.get_mut(start..start + self.stride)?;
+        let result = f(row);
+        if self.stride > 0
+            && !self.width.is_multiple_of(8)
+            && let Some(last) = row.last_mut()
+        {
+            *last &= Self::tail_mask(self.width);
+        }
+        Some(result)
     }
 
     /// Returns the pixel at `(x, y)` as `0` or `1`.
@@ -1245,6 +1268,20 @@ mod tests {
         commented.extend_from_slice(img.as_bytes());
         let decoded_commented = BitImage::from_pbm(&commented)?;
         assert_eq!(img, decoded_commented);
+        Ok(())
+    }
+
+    #[test]
+    fn with_row_mut_clears_trailing_padding_bits() -> Result<(), BitmapError> {
+        let mut img = BitImage::try_new(11, 2)?;
+        let ret = img.with_row_mut(0, |row| {
+            row.fill(0xFF);
+            42
+        });
+        assert_eq!(ret, Some(42));
+        assert_eq!(img.row(0), Some(&[0xFF, 0xE0][..]));
+        assert_eq!(img.count_ones(), 11);
+        assert!(img.with_row_mut(2, |_| ()).is_none());
         Ok(())
     }
 

@@ -214,3 +214,47 @@ export async function deleteTransientJob(jobId: string): Promise<void> {
     db.close();
   }
 }
+
+export async function clearAllTransientJobs(): Promise<void> {
+  const db = await openDb();
+  try {
+    const tx = db.transaction(STORE_TRANSIENT, 'readwrite');
+    tx.objectStore(STORE_TRANSIENT).clear();
+    await txDone(tx);
+  } finally {
+    db.close();
+  }
+}
+
+export async function pruneStaleTransientJobs(maxAgeMs: number): Promise<number> {
+  const db = await openDb();
+  try {
+    const tx = db.transaction(STORE_TRANSIENT, 'readwrite');
+    const store = tx.objectStore(STORE_TRANSIENT);
+    const cutoff = Date.now() - Math.max(0, maxAgeMs);
+    let deleted = 0;
+
+    await new Promise<void>((resolve, reject) => {
+      const req = store.openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) {
+          resolve();
+          return;
+        }
+        const job = cursor.value as Partial<TransientJob>;
+        if (typeof job.createdAt !== 'number' || job.createdAt < cutoff) {
+          cursor.delete();
+          deleted += 1;
+        }
+        cursor.continue();
+      };
+      req.onerror = () => reject(req.error ?? new Error('Failed to scan transient jobs'));
+    });
+
+    await txDone(tx);
+    return deleted;
+  } finally {
+    db.close();
+  }
+}

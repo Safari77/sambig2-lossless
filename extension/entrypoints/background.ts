@@ -1,10 +1,12 @@
 import { browser } from 'wxt/browser';
 import {
+  clearAllTransientJobs,
   clearQueue,
   countQueue,
   deleteTransientJob,
   enqueueItems,
   listQueue,
+  pruneStaleTransientJobs,
   putTransientJob,
 } from '../lib/db';
 import { encodeBlobsToPdf, encodeBlobsToWebp } from '../lib/encode-client';
@@ -630,15 +632,20 @@ export default defineBackground({
       });
     }
 
+    const TRANSIENT_JOB_MAX_AGE_MS = 60 * 60 * 1000;
+
     browser.runtime.onInstalled.addListener(() => {
+      void clearAllTransientJobs().catch(() => undefined);
       void enqueueMenuWork(setupContextMenus).then(() => syncQueueUiState());
     });
 
     browser.runtime.onStartup.addListener(() => {
+      void clearAllTransientJobs().catch(() => undefined);
       void enqueueMenuWork(setupContextMenus).then(() => syncQueueUiState());
     });
 
-    // Re-sync toolbar badge immediately whenever the MV3 background wakes up.
+    // Re-sync toolbar badge and prune orphaned transient jobs whenever the MV3 background wakes up.
+    void pruneStaleTransientJobs(TRANSIENT_JOB_MAX_AGE_MS).catch(() => undefined);
     void syncQueueUiState();
 
     const contextMenus = getContextMenus();

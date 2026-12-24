@@ -61,7 +61,9 @@ impl From<EncodingModeOption> for EncodingMode {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ResidualStrategyOption {
-    /// Evaluate cropped Generic Region (`OR`/`XOR`) and Type 42 Refinement and keep smaller.
+    /// Evaluate cropped Generic Region (`OR`/`XOR`) and Type 42 Refinement when cost-effective
+    /// and keep smaller (skips Type 42 when residual ink exceeds text ink on subset diffs or
+    /// remaining payload budget is below 18 bytes).
     #[default]
     Auto,
     /// Always emit a cropped Generic Region (Type 38) residual.

@@ -5,6 +5,8 @@
 //! (`TOPLEFT` or `BOTTOMLEFT`). Supports exact symbol placement (`R_I = 0`) and
 //! inline symbol refinement (`SBREFINE = 1`, `R_I = 1`, Clause 6.4.11).
 
+use std::{error::Error, fmt};
+
 use crate::{
     arith_int::{ArithIntEncoder, IaIdEncoder},
     bitmap::{BitImage, BitmapError, BlitOp},
@@ -12,6 +14,40 @@ use crate::{
     refinement::{RefinementParams, RefinementTemplate, encode_refinement_bitmap_into},
     segment::{CombinationOperator, RegionSegmentInfo},
 };
+
+/// Errors returned when validating inputs to [`encode_text_region_segment`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextRegionError {
+    /// `TextRegionParams::comb_op` is not [`CombinationOperator::Or`].
+    UnsupportedCombOp {
+        /// The unsupported operator supplied by the caller.
+        comb_op: CombinationOperator,
+    },
+    /// A [`SymbolInstance::symbol_id`] is outside `0..dict.len()`.
+    SymbolIdOutOfRange {
+        /// The out-of-range symbol ID.
+        symbol_id: u32,
+        /// Number of symbols available in the dictionary slice.
+        dict_len: usize,
+    },
+}
+
+impl fmt::Display for TextRegionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedCombOp { comb_op } => write!(
+                f,
+                "unsupported text region combination operator {comb_op:?}: only CombinationOperator::Or is supported"
+            ),
+            Self::SymbolIdOutOfRange { symbol_id, dict_len } => write!(
+                f,
+                "symbol_id {symbol_id} is out of range for dictionary of length {dict_len}"
+            ),
+        }
+    }
+}
+
+impl Error for TextRegionError {}
 
 /// Reference corner used to position each symbol instance (`REFCORNER`, Table 17).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -125,6 +161,9 @@ pub struct TextRegionParams {
     /// Signed 5-bit `SBDSOFFSET` (`-16..=+15`).
     pub ds_offset: i8,
     /// Internal symbol combination operator (`SBCOMBOP`).
+    ///
+    /// [`encode_text_region_segment`] accepts only [`CombinationOperator::Or`] so encoding
+    /// stays strictly identical to [`simulate_text_region`].
     pub comb_op: CombinationOperator,
     /// Inline refinement template (`SBRTEMPLATE`, used when `refine == true`).
     pub ref_template: RefinementTemplate,
@@ -165,36 +204,62 @@ pub const fn rd_offset_for_ref_shift(delta_dim: i32, desired_ref_shift: i32) -> 
     desired_ref_shift - delta_dim.div_euclid(2)
 }
 
+fn validate_text_region_inputs(
+    dict: &[BitImage],
+    instances: &[SymbolInstance],
+    params: &TextRegionParams,
+) -> Result<(), TextRegionError> {
+    if params.comb_op != CombinationOperator::Or {
+        return Err(TextRegionError::UnsupportedCombOp { comb_op: params.comb_op });
+    }
+    let dict_len = dict.len();
+    for inst in instances {
+        if inst.symbol_id as usize >= dict_len {
+            return Err(TextRegionError::SymbolIdOutOfRange {
+                symbol_id: inst.symbol_id,
+                dict_len,
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Encodes a complete Text Region segment payload (Type 6, Clause 7.4.3).
 ///
 /// Sorts instances into strip order `(strip_index, s, t)` automatically without
 /// mutating the caller's slice. All integer coders, `IAID`, and inline refinement
 /// pixels share one continuous [`MqEncoder`] stream and preserve their contexts
 /// across all instances in the segment.
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`TextRegionError::UnsupportedCombOp`] if `params.comb_op` is not
+/// [`CombinationOperator::Or`], or [`TextRegionError::SymbolIdOutOfRange`] if any
+/// instance references a `symbol_id >= dict.len()`.
 pub fn encode_text_region_segment(
     region_info: &RegionSegmentInfo,
     dict: &[BitImage],
     instances: &[SymbolInstance],
     params: &TextRegionParams,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, TextRegionError> {
+    validate_text_region_inputs(dict, instances, params)?;
     let order = sort_instance_order(dict, instances, params.strip_size, params.ref_corner);
-    encode_text_region_ordered(region_info, dict, instances, &order, params)
+    Ok(encode_text_region_ordered(region_info, dict, instances, &order, params))
 }
 
 /// Encodes a Text Region segment after computing the optimal `SBDSOFFSET` from a single sort pass,
 /// returning `(payload, ds_offset)`.
-#[must_use]
 pub(crate) fn encode_text_region_with_optimal_ds(
     region_info: &RegionSegmentInfo,
     dict: &[BitImage],
     instances: &[SymbolInstance],
     params: &TextRegionParams,
-) -> (Vec<u8>, i8) {
+) -> Result<(Vec<u8>, i8), TextRegionError> {
+    validate_text_region_inputs(dict, instances, params)?;
     let order = sort_instance_order(dict, instances, params.strip_size, params.ref_corner);
     let ds_offset = ds_offset_from_order(dict, instances, &order);
     let resolved = TextRegionParams { ds_offset, ..*params };
-    (encode_text_region_ordered(region_info, dict, instances, &order, &resolved), ds_offset)
+    Ok((encode_text_region_ordered(region_info, dict, instances, &order, &resolved), ds_offset))
 }
 
 fn sort_instance_order(
@@ -279,7 +344,7 @@ fn encode_text_region_ordered(
         | (u16::from(params.strip_size as u8) << 2)
         | (u16::from(params.ref_corner as u8) << 4)
         // bit 6: TRANSPOSED = 0
-        | (u16::from((params.comb_op as u8) & 0x03) << 7)
+        // bits 7..=8: SBCOMBOP = 0 (OR, validated by validate_text_region_inputs)
         // bit 9: SBDEFPIXEL = 0
         | (ds_bits << 10)
         | (u16::from(params.ref_template as u8) << 15);
@@ -590,9 +655,9 @@ pub(crate) fn decode_text_region_payload(
 #[cfg(test)]
 mod tests {
     use super::{
-        ReferenceCorner, StripSize, SymbolInstance, TextRegionParams, decode_text_region_payload,
-        encode_text_region_segment, inline_ref_offset, rd_offset_for_ref_shift,
-        simulate_text_region,
+        ReferenceCorner, StripSize, SymbolInstance, TextRegionError, TextRegionParams,
+        decode_text_region_payload, encode_text_region_segment, inline_ref_offset,
+        rd_offset_for_ref_shift, simulate_text_region,
     };
     use crate::{
         bitmap::{BitImage, BitmapError},
@@ -629,7 +694,7 @@ mod tests {
         raw_instances: &[(usize, i32, i32)],
         sd_template: GenericTemplate,
         text_params: &TextRegionParams,
-    ) -> Result<(), BitmapError> {
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let encoded_dict = encode_symbol_dict(symbols, &SymbolDictParams::new(sd_template));
         let mut instances = Vec::with_capacity(raw_instances.len());
         for &(orig_id, x, y) in raw_instances {
@@ -646,7 +711,7 @@ mod tests {
             &encoded_dict.exported_symbols,
             &instances,
             text_params,
-        );
+        )?;
 
         // Internal decoder check.
         let dec_dict = decode_symbol_dict_payload(&encoded_dict.payload)?;
@@ -677,7 +742,8 @@ mod tests {
     }
 
     #[test]
-    fn exact_text_region_multi_stamp_all_strips_and_corners() -> Result<(), BitmapError> {
+    fn exact_text_region_multi_stamp_all_strips_and_corners()
+    -> Result<(), Box<dyn std::error::Error>> {
         let letter_a = stamp(&["..#..", ".#.#.", "#...#", "#####", "#...#", "#...#"])?;
         let letter_h = stamp(&["#...#", "#...#", "#####", "#...#", "#...#", "#...#"])?;
         let dot = stamp(&["##", "##"])?;
@@ -725,7 +791,8 @@ mod tests {
     }
 
     #[test]
-    fn single_symbol_dictionary_codelen_zero_all_decoders() -> Result<(), BitmapError> {
+    fn single_symbol_dictionary_codelen_zero_all_decoders() -> Result<(), Box<dyn std::error::Error>>
+    {
         let sym = stamp(&["###", "#.#", "###"])?;
         let placements = vec![(0, 4, 5), (0, 12, 5), (0, 2, 17), (0, 20, 18)];
         let params = TextRegionParams {
@@ -739,7 +806,7 @@ mod tests {
     }
 
     #[test]
-    fn symbol_dict_templates_1_2_3_with_text_region() -> Result<(), BitmapError> {
+    fn symbol_dict_templates_1_2_3_with_text_region() -> Result<(), Box<dyn std::error::Error>> {
         let s0 = stamp(&["#.#", ".#.", "#.#"])?;
         let s1 = stamp(&["####", "#..#", "#..#", "####"])?;
         let s2 = stamp(&["#####", "..#..", "..#..", "..#..", "..#.."])?;
@@ -757,6 +824,50 @@ mod tests {
                 &params,
             )?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unsupported_comb_op_and_out_of_range_symbol_id() -> Result<(), BitmapError> {
+        let sym = stamp(&["##", "##"])?;
+        let region_info = RegionSegmentInfo::new(16, 16, 0, 0, CombinationOperator::Or);
+        let dict = [sym.clone()];
+        let valid_inst = [SymbolInstance::exact(0, 1, 1)];
+
+        for comb_op in [
+            CombinationOperator::And,
+            CombinationOperator::Xor,
+            CombinationOperator::Xnor,
+            CombinationOperator::Replace,
+        ] {
+            let params = TextRegionParams { comb_op, ..TextRegionParams::default() };
+            assert_eq!(
+                encode_text_region_segment(&region_info, &dict, &valid_inst, &params),
+                Err(TextRegionError::UnsupportedCombOp { comb_op })
+            );
+        }
+
+        let bad_exact = [SymbolInstance::exact(1, 0, 0)];
+        assert_eq!(
+            encode_text_region_segment(
+                &region_info,
+                &dict,
+                &bad_exact,
+                &TextRegionParams::default()
+            ),
+            Err(TextRegionError::SymbolIdOutOfRange { symbol_id: 1, dict_len: 1 })
+        );
+
+        let bad_refined = [SymbolInstance::refined(2, 0, 0, sym, 0, 0)];
+        assert_eq!(
+            encode_text_region_segment(
+                &region_info,
+                &dict,
+                &bad_refined,
+                &TextRegionParams { refine: true, ..TextRegionParams::default() }
+            ),
+            Err(TextRegionError::SymbolIdOutOfRange { symbol_id: 2, dict_len: 1 })
+        );
         Ok(())
     }
 
@@ -786,7 +897,7 @@ mod tests {
         symbols: &[BitImage],
         instances: &[SymbolInstance],
         text_params: &TextRegionParams,
-    ) -> Result<(), BitmapError> {
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let sd_params = if cfg!(miri) {
             SymbolDictParams::new(GenericTemplate::Template2)
         } else {
@@ -818,7 +929,7 @@ mod tests {
             &encoded_dict.exported_symbols,
             &remapped,
             text_params,
-        );
+        )?;
 
         let dec_dict = decode_symbol_dict_payload(&encoded_dict.payload)?;
         let dec_internal = decode_text_region_payload(&text_payload, &dec_dict)?;
@@ -847,7 +958,8 @@ mod tests {
     }
 
     #[test]
-    fn inline_refinement_exhaustive_rdw_rdh_rdx_rdy_grid_all_decoders() -> Result<(), BitmapError> {
+    fn inline_refinement_exhaustive_rdw_rdh_rdx_rdy_grid_all_decoders()
+    -> Result<(), Box<dyn std::error::Error>> {
         // Two asymmetric prototypes so any 1-px shift bug in RDW/RDH/RDX/RDY immediately shows up.
         let proto0 = stamp(&[
             ".####..", "##..##.", "##.....", "#####..", "##..##.", "##...#.", ".####..", "..#....",
@@ -965,7 +1077,8 @@ mod tests {
     }
 
     #[test]
-    fn inline_refinement_single_symbol_dict_mixed_exact_and_refined() -> Result<(), BitmapError> {
+    fn inline_refinement_single_symbol_dict_mixed_exact_and_refined()
+    -> Result<(), Box<dyn std::error::Error>> {
         let proto = stamp(&[".###.", "#...#", "#####", "#....", ".####"])?;
         let mut taller = BitImage::try_new(4, 6)?; // rdw = -1, rdh = +1
         taller.blit(&proto, -1, 0, crate::bitmap::BlitOp::Or);

@@ -33,7 +33,12 @@ pub enum ResidualStrategy {
     GenericRegion,
     /// Encode the full page correction as Type 42 (`REPLACE`) referencing the page buffer.
     RefinementRegion,
-    /// Encode both candidates and pick whichever produces fewer bytes.
+    /// Evaluate cropped Generic Region (`OR`/`XOR`) and Type 42 Refinement when cost-effective
+    /// and pick whichever produces fewer bytes.
+    ///
+    /// Skips full-page Type 42 evaluation when `rendered_text` is a strict subset of `target`
+    /// and the unexplained residual has more foreground pixels than the rendered text layer, or
+    /// when the remaining payload byte budget is below 18 bytes.
     #[default]
     Auto,
 }

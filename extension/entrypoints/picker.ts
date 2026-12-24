@@ -8,37 +8,24 @@ interface PickerWindowState {
   cleanup?: () => void;
 }
 
-async function blobUrlToDataUrl(blobUrl: string, img: HTMLImageElement): Promise<string> {
-  try {
-    const response = await fetch(blobUrl);
-    const blob = await response.blob();
-    return await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => {
-        if (typeof reader.result === 'string') {
-          resolve(reader.result);
-        } else {
-          reject(new Error('FileReader did not produce a string'));
-        }
-      };
-      reader.onerror = () => reject(reader.error ?? new Error('FileReader failed'));
-      reader.readAsDataURL(blob);
-    });
-  } catch {
-    const w = img.naturalWidth || img.width;
-    const h = img.naturalHeight || img.height;
-    const canvas = document.createElement('canvas');
-    canvas.width = w;
-    canvas.height = h;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) {
-      throw new Error('Failed to copy blob image in page context');
-    }
-    ctx.fillStyle = '#ffffff';
-    ctx.fillRect(0, 0, w, h);
-    ctx.drawImage(img, 0, 0);
-    return canvas.toDataURL('image/png');
+async function blobUrlToDataUrl(blobUrl: string): Promise<string> {
+  const response = await fetch(blobUrl);
+  if (!response.ok) {
+    throw new Error(`Failed to fetch blob image (HTTP ${response.status})`);
   }
+  const blob = await response.blob();
+  return await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        resolve(reader.result);
+      } else {
+        reject(new Error('FileReader did not produce a string'));
+      }
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('FileReader failed'));
+    reader.readAsDataURL(blob);
+  });
 }
 
 export default defineUnlistedScript(() => {
@@ -307,7 +294,7 @@ export default defineUnlistedScript(() => {
       const fallback = img.alt?.trim() || `picked-${idx + 1}`;
       const filename = deriveImageFilename(src, undefined, src.startsWith('blob:') ? `${fallback}.png` : undefined);
       if (src.startsWith('blob:')) {
-        const dataUrl = await blobUrlToDataUrl(src, img);
+        const dataUrl = await blobUrlToDataUrl(src);
         items.push({ url: src, filename, dataUrl });
       } else {
         items.push({ url: src, filename });

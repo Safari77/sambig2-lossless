@@ -16,7 +16,7 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{SystemTime, UNIX_EPOCH};
-use std::{error::Error, fmt, str::FromStr};
+use std::{borrow::Cow, error::Error, fmt, str::FromStr};
 #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
 use std::{
     fs::{self, OpenOptions},
@@ -38,6 +38,56 @@ const CAL_GRAY_WHITE_POINT: [f32; 3] = [0.9505, 1.0, 1.0890];
 
 /// Gamma value for `CalGray` color space.
 const CAL_GRAY_GAMMA: f32 = 2.2;
+
+/// Error returned when validating inputs to [`build_pdf_from_streams`] or
+/// [`build_pdf_from_streams_with_metadata`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PdfError {
+    /// No pages were provided.
+    EmptyDocument,
+    /// `dimensions.len()` does not match `streams.page_streams.len()`.
+    PageCountMismatch {
+        /// Number of `(width, height)` page dimensions provided.
+        dimensions: usize,
+        /// Number of encoded page streams provided.
+        streams: usize,
+    },
+}
+
+impl fmt::Display for PdfError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyDocument => f.write_str("cannot build PDF document with zero pages"),
+            Self::PageCountMismatch { dimensions, streams } => write!(
+                f,
+                "PDF page count mismatch: got {dimensions} dimension entries and {streams} page streams"
+            ),
+        }
+    }
+}
+
+impl Error for PdfError {}
+
+/// Normalizes `\r\n` and standalone `\r` line endings to `\n` so PDF `/Info` strings and
+/// `xmp-writer` XML packets stay synchronized without raw CR bytes (XML 1.0 §2.11).
+fn normalize_newlines(s: &str) -> Cow<'_, str> {
+    if !s.contains('\r') {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(ch);
+        }
+    }
+    Cow::Owned(out)
+}
 
 /// Monotonic counter ensuring unique temporary filenames across threads in [`write_atomic`].
 #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
@@ -443,20 +493,24 @@ pub fn encode_pdf_document_with_metadata(
     } else {
         PDF_POINTS_PER_INCH
     };
-    build_pdf_from_streams_with_metadata(&dims, &streams, x_dpi, y_dpi, metadata)
+    build_pdf_from_streams_inner(&dims, &streams, x_dpi, y_dpi, metadata)
 }
 
 /// Builds a multi-page PDF/A-2b (PDF 1.7) document from pre-encoded [`PdfJbig2Streams`].
 ///
 /// Each `(width, height)` entry in `dimensions` pairs with the corresponding stream in
 /// `streams.page_streams`. Non-positive DPI values default to `72.0` (`1 pt == 1 px`).
-#[must_use]
+///
+/// # Errors
+///
+/// Returns [`PdfError::EmptyDocument`] if `dimensions` is empty, or
+/// [`PdfError::PageCountMismatch`] if `dimensions.len() != streams.page_streams.len()`.
 pub fn build_pdf_from_streams(
     dimensions: &[(u32, u32)],
     streams: &PdfJbig2Streams,
     x_dpi: f64,
     y_dpi: f64,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, PdfError> {
     build_pdf_from_streams_with_metadata(dimensions, streams, x_dpi, y_dpi, &PdfMetadata::default())
 }
 
@@ -465,9 +519,33 @@ pub fn build_pdf_from_streams(
 ///
 /// Uses calibrated `CalGray` color space on each 1-bit `/JBIG2Decode` image `XObject` so no
 /// embedded ICC `OutputIntent` is required, embeds an uncompressed PDF/A-2b XMP packet via
-/// `xmp_writer`, and sets a deterministic 16-byte trailer `/ID`.
-#[must_use]
+/// `xmp_writer`, normalizes `\r\n`/`\r` to `\n` across `/Info` and XMP strings, and sets a
+/// deterministic 16-byte trailer `/ID`.
+///
+/// # Errors
+///
+/// Returns [`PdfError::EmptyDocument`] if `dimensions` is empty, or
+/// [`PdfError::PageCountMismatch`] if `dimensions.len() != streams.page_streams.len()`.
 pub fn build_pdf_from_streams_with_metadata(
+    dimensions: &[(u32, u32)],
+    streams: &PdfJbig2Streams,
+    x_dpi: f64,
+    y_dpi: f64,
+    metadata: &PdfMetadata,
+) -> Result<Vec<u8>, PdfError> {
+    if dimensions.len() != streams.page_streams.len() {
+        return Err(PdfError::PageCountMismatch {
+            dimensions: dimensions.len(),
+            streams: streams.page_streams.len(),
+        });
+    }
+    if dimensions.is_empty() {
+        return Err(PdfError::EmptyDocument);
+    }
+    Ok(build_pdf_from_streams_inner(dimensions, streams, x_dpi, y_dpi, metadata))
+}
+
+fn build_pdf_from_streams_inner(
     dimensions: &[(u32, u32)],
     streams: &PdfJbig2Streams,
     x_dpi: f64,
@@ -475,11 +553,23 @@ pub fn build_pdf_from_streams_with_metadata(
     metadata: &PdfMetadata,
 ) -> Vec<u8> {
     let count = dimensions.len().min(streams.page_streams.len());
+    let norm_title = metadata.title.as_deref().map(normalize_newlines);
+    let norm_author = metadata.author.as_deref().map(normalize_newlines);
+    let norm_creator = metadata.creator.as_deref().map(normalize_newlines);
+    let norm_producer = metadata.producer.as_deref().map(normalize_newlines);
+    let norm_meta = PdfMetadata {
+        title: norm_title.as_deref().map(str::to_owned),
+        author: norm_author.as_deref().map(str::to_owned),
+        creator: norm_creator.as_deref().map(str::to_owned),
+        producer: norm_producer.as_deref().map(str::to_owned),
+        creation_date: metadata.creation_date,
+        mod_date: metadata.mod_date,
+    };
     let has_globals = !streams.globals_stream.is_empty();
     let safe_x_dpi = if x_dpi.is_finite() && x_dpi > 0.0 { x_dpi } else { PDF_POINTS_PER_INCH };
     let safe_y_dpi = if y_dpi.is_finite() && y_dpi > 0.0 { y_dpi } else { PDF_POINTS_PER_INCH };
 
-    let file_id = compute_file_id(dimensions, streams, safe_x_dpi, safe_y_dpi, metadata);
+    let file_id = compute_file_id(dimensions, streams, safe_x_dpi, safe_y_dpi, &norm_meta);
 
     let est_size = streams.globals_stream.len()
         + streams.page_streams.iter().map(Vec::len).sum::<usize>()
@@ -511,22 +601,22 @@ pub fn build_pdf_from_streams_with_metadata(
     // 2. Optional `/Info` dictionary synchronized with XMP properties.
     if let Some(info_ref) = info_id {
         let mut info = pdf.document_info(info_ref);
-        if let Some(title) = metadata.title.as_deref() {
+        if let Some(title) = norm_meta.title.as_deref() {
             info.title(TextStr(title));
         }
-        if let Some(author) = metadata.author.as_deref() {
+        if let Some(author) = norm_meta.author.as_deref() {
             info.author(TextStr(author));
         }
-        if let Some(creator) = metadata.creator.as_deref() {
+        if let Some(creator) = norm_meta.creator.as_deref() {
             info.creator(TextStr(creator));
         }
-        if let Some(producer) = metadata.producer.as_deref() {
+        if let Some(producer) = norm_meta.producer.as_deref() {
             info.producer(TextStr(producer));
         }
-        if let Some(dt) = metadata.creation_date {
+        if let Some(dt) = norm_meta.creation_date {
             info.creation_date(dt.to_pdf_date());
         }
-        if let Some(dt) = metadata.mod_date {
+        if let Some(dt) = norm_meta.mod_date {
             info.modified_date(dt.to_pdf_date());
         }
     }
@@ -585,22 +675,22 @@ pub fn build_pdf_from_streams_with_metadata(
     let mut xmp = XmpWriter::new();
     xmp.pdfa_part(2);
     xmp.pdfa_conformance("B");
-    if let Some(title) = metadata.title.as_deref() {
+    if let Some(title) = norm_meta.title.as_deref() {
         xmp.title([(None, title)]);
     }
-    if let Some(author) = metadata.author.as_deref() {
+    if let Some(author) = norm_meta.author.as_deref() {
         xmp.creator([author]);
     }
-    if let Some(creator) = metadata.creator.as_deref() {
+    if let Some(creator) = norm_meta.creator.as_deref() {
         xmp.creator_tool(creator);
     }
-    if let Some(producer) = metadata.producer.as_deref() {
+    if let Some(producer) = norm_meta.producer.as_deref() {
         xmp.producer(producer);
     }
-    if let Some(dt) = metadata.creation_date {
+    if let Some(dt) = norm_meta.creation_date {
         xmp.create_date(dt.to_xmp_datetime());
     }
-    if let Some(dt) = metadata.mod_date {
+    if let Some(dt) = norm_meta.mod_date {
         xmp.modify_date(dt.to_xmp_datetime());
     }
     let xmp_bytes = xmp.finish(None);
@@ -804,8 +894,8 @@ mod tests {
     #[cfg(all(feature = "fs", not(miri), not(target_arch = "wasm32")))]
     use super::write_atomic;
     use super::{
-        PdfMetadata, PdfTimestamp, build_pdf_from_streams_with_metadata, encode_pdf_document,
-        encode_pdf_document_with_metadata, md5_digest,
+        PdfError, PdfMetadata, PdfTimestamp, build_pdf_from_streams_with_metadata,
+        encode_pdf_document, encode_pdf_document_with_metadata, md5_digest,
     };
     use crate::{
         EncoderConfig, EncodingMode, PdfJbig2Streams,
@@ -921,7 +1011,8 @@ mod tests {
     }
 
     #[test]
-    fn pdf_a2b_metadata_calgray_lengths_and_determinism() -> Result<(), BitmapError> {
+    fn pdf_a2b_metadata_calgray_lengths_and_determinism() -> Result<(), Box<dyn std::error::Error>>
+    {
         let mut p1 = BitImage::try_new(32, 24)?;
         for y in 4..12 {
             for x in 4..12 {
@@ -980,7 +1071,7 @@ mod tests {
             globals_stream: b"abc\n".to_vec(),
             page_streams: vec![b"xyz\n".to_vec()],
         };
-        let pdf_eol = build_pdf_from_streams_with_metadata(&[(8, 8)], &streams, 72.0, 72.0, &meta);
+        let pdf_eol = build_pdf_from_streams_with_metadata(&[(8, 8)], &streams, 72.0, 72.0, &meta)?;
         assert_all_stream_lengths_exact(&pdf_eol);
 
         #[cfg(not(miri))]
@@ -1080,6 +1171,69 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn build_pdf_validates_empty_and_mismatched_slices() {
+        let empty = PdfJbig2Streams { globals_stream: Vec::new(), page_streams: Vec::new() };
+        assert_eq!(
+            build_pdf_from_streams_with_metadata(&[], &empty, 72.0, 72.0, &PdfMetadata::default()),
+            Err(PdfError::EmptyDocument)
+        );
+        let one_stream =
+            PdfJbig2Streams { globals_stream: Vec::new(), page_streams: vec![b"x".to_vec()] };
+        assert_eq!(
+            build_pdf_from_streams_with_metadata(
+                &[(8, 8), (16, 16)],
+                &one_stream,
+                72.0,
+                72.0,
+                &PdfMetadata::default()
+            ),
+            Err(PdfError::PageCountMismatch { dimensions: 2, streams: 1 })
+        );
+    }
+
+    #[test]
+    fn metadata_normalizes_crlf_and_cr_in_info_and_xmp() -> Result<(), PdfError> {
+        let streams =
+            PdfJbig2Streams { globals_stream: Vec::new(), page_streams: vec![b"abc".to_vec()] };
+        let meta = PdfMetadata::new()
+            .with_title("Line 1\r\nLine 2\rLine 3")
+            .with_author("A\r\nB")
+            .with_creator("C\rD")
+            .with_producer("P\r\nQ");
+        let pdf = build_pdf_from_streams_with_metadata(&[(8, 8)], &streams, 72.0, 72.0, &meta)?;
+        let text = String::from_utf8_lossy(&pdf);
+        assert!(text.contains("<rdf:li xml:lang=\"x-default\">Line 1\nLine 2\nLine 3</rdf:li>"));
+        assert!(text.contains("<rdf:li>A\nB</rdf:li>"));
+        assert!(text.contains("<xmp:CreatorTool>C\nD</xmp:CreatorTool>"));
+        assert!(text.contains("<pdf:Producer>P\nQ</pdf:Producer>"));
+        assert!(text.contains(
+            "/Title <FEFF004C0069006E006500200031000A004C0069006E006500200032000A004C0069006E006500200033>"
+        ));
+        assert!(text.contains("/Author <FEFF0041000A0042>"));
+        assert!(text.contains("/Creator <FEFF0043000A0044>"));
+        assert!(text.contains("/Producer <FEFF0050000A0051>"));
+        assert!(!text.contains("000D"));
+        assert!(!text.contains("<rdf:li xml:lang=\"x-default\">Line 1\r"));
+        assert!(!text.contains("<rdf:li>A\r"));
+        assert!(!text.contains("<xmp:CreatorTool>C\r"));
+        assert!(!text.contains("<pdf:Producer>P\r"));
+        let normalized_meta = PdfMetadata::new()
+            .with_title("Line 1\nLine 2\nLine 3")
+            .with_author("A\nB")
+            .with_creator("C\nD")
+            .with_producer("P\nQ");
+        let pdf_norm = build_pdf_from_streams_with_metadata(
+            &[(8, 8)],
+            &streams,
+            72.0,
+            72.0,
+            &normalized_meta,
+        )?;
+        assert_eq!(pdf, pdf_norm);
         Ok(())
     }
 

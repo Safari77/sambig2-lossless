@@ -58,14 +58,16 @@ pub use grayscale::{
 #[cfg(all(feature = "fs", not(target_arch = "wasm32")))]
 pub use pdf::write_atomic;
 pub use pdf::{
-    PdfMetadata, PdfTimestamp, PdfTimestampError, build_pdf_from_streams,
+    PdfError, PdfMetadata, PdfTimestamp, PdfTimestampError, build_pdf_from_streams,
     build_pdf_from_streams_with_metadata, encode_pdf_document, encode_pdf_document_with_metadata,
 };
 pub use refinement::{RefinementParams, RefinementTemplate};
 pub use residual::{EncodedResidual, ResidualParams, ResidualStrategy};
 pub use segment::{CombinationOperator, PageInfo, RegionSegmentInfo, SegmentType};
 pub use symdict::{EncodedSymbolDict, SymbolDictParams};
-pub use text::{ReferenceCorner, StripSize, SymbolInstance, SymbolRefinement, TextRegionParams};
+pub use text::{
+    ReferenceCorner, StripSize, SymbolInstance, SymbolRefinement, TextRegionError, TextRegionParams,
+};
 #[cfg(feature = "webp")]
 pub use webp::{WebpError, encode_bitimage_lossless_webp, encode_luma_lossless_webp};
 pub use wolf_jolion::{
@@ -100,6 +102,10 @@ use crate::{
 pub enum EncodingMode {
     /// Encode with Symbol Dictionary + Text Region + Residual and also evaluate raw
     /// Generic Region (Type 38), keeping whichever output is smaller.
+    ///
+    /// Aborts component extraction early when a page is overwhelmingly halftone/dither noise
+    /// (`>= 10,000` qualifying components with `>= 80%` fitting in `8×8`), falling back to raw
+    /// Generic Region coding.
     #[default]
     Auto,
     /// Always use Symbol Dictionary (Type 0) + Text Region (Type 6) + Residual closure
@@ -935,7 +941,7 @@ fn build_text_and_residual(
     let region_info =
         RegionSegmentInfo::new(page.width(), page.height(), 0, 0, CombinationOperator::Or);
     let (text_payload, _ds_offset) =
-        encode_text_region_with_optimal_ds(&region_info, dict, insts, &text_params);
+        encode_text_region_with_optimal_ds(&region_info, dict, insts, &text_params).ok()?;
 
     let max_residual_payload = if let Some(budget) = max_total_bytes {
         let base_bytes = fixed_overhead.saturating_add(text_payload.len());

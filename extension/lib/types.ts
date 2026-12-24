@@ -73,7 +73,7 @@ export const DEFAULT_ENCODER_SETTINGS: EncoderSettings = {
   threshold: 128,
   despeckleEnabled: false,
   despeckleArea: 10,
-  mode: 'genericOnly',
+  mode: 'auto',
   residual: 'auto',
   inlineRefinement: true,
   tpgdon: true,

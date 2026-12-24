@@ -291,6 +291,17 @@ fn pack_dil3x3_u64(rows: &[u32], arena: &mut Vec<u64>) -> u32 {
 
 /// Clusters connected components across `pages_components` into dictionary prototypes
 /// and per-page exact/refined [`SymbolInstance`] lists.
+///
+/// # Heuristics & Clamping
+///
+/// - `max_align_shift` is clamped to `0..=3`, and `max_xor_ratio` is clamped to `0.0..=0.5`.
+/// - Near-match clustering is skipped for glyphs with area `< 9` pixels, and rejects
+///   candidates whose XOR distance exceeds `45%` of `member_ones + proto_ones` regardless of
+///   `max_xor_ratio`.
+/// - Each `(width, height)` candidate bucket retains at most 64 prototype entries.
+/// - Exact medoid promotion runs only for clusters with `3..=24` distinct variants.
+/// - Two-occurrence clusters with 2 distinct variants are pruned if `proto_area < 25` and
+///   `xor_dist > 2`.
 #[must_use]
 pub fn cluster_components(
     pages_components: &[Vec<ConnectedComponent>],

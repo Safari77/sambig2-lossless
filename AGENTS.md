@@ -19,11 +19,11 @@ Instructions and engineering invariants for coding agents working on `sambig2-lo
 1. **100% Bit-Exact Losslessness**:
    - Every encoding path (`EncodingMode::Auto`, `SymbolText`, `GenericOnly` and `ResidualStrategy::Auto`, `GenericRegion`, `RefinementRegion`) must reconstruct a bitmap bit-identical to the input `BitImage`.
    - Never substitute a near-match glyph without inline refinement (`R_I = 1`) or exact residual closure (`src/residual.rs`).
-   - Whenever you change `src/text.rs`, keep `simulate_text_region` strictly identical to the ITU-T T.88 decoding semantics of `encode_text_region_segment`.
+   - Whenever you change `src/text.rs`, keep `simulate_text_region` strictly identical to the ITU-T T.88 decoding semantics of `encode_text_region_segment` for its validated contract (`SBCOMBOP = OR`, `SBDEFPIXEL = 0`, and `symbol_id < dict.len()`). `encode_text_region_segment` returns `TextRegionError` for any other `comb_op` or out-of-range `symbol_id`.
 
 2. **`BitImage` Polarity & Row Padding (`src/bitmap.rs`)**:
    - MSB-first packed 1-bit rows where `1` = foreground (black) and `0` = background (white), matching ITU-T T.88 and Netpbm PBM `P4`.
-   - Unused trailing padding bits beyond `width` in the final byte of every row **must remain `0`**. Any mutating helper must preserve this invariant (call `clear_padding_bits` when needed) so byte-wise equality, `count_ones`, `xor_with`, `subtract`, and `is_subset_of` stay exact.
+   - Unused trailing padding bits beyond `width` in the final byte of every row **must remain `0`**. Any mutating helper must preserve this invariant (`row_mut` is `pub(crate)`; external callers use `with_row_mut`, which masks trailing padding bits automatically) so byte-wise equality, `count_ones`, `xor_with`, `subtract`, and `is_subset_of` stay exact.
 
 3. **Connected-Component Isolation (`src/cc.rs`)**:
    - Candidate symbol bitmaps must be materialized strictly from their own horizontal runs so neighboring/overlapping components never bleed in. This preserves $P_{\text{text}} \subseteq I$ for exact-match placements, allowing compact `OR` residual segments instead of `XOR`.
@@ -34,7 +34,7 @@ Instructions and engineering invariants for coding agents working on `sambig2-lo
    - If a compile-time constant table or proven-in-bounds hot loop genuinely requires indexing, annotate it explicitly with `#[expect(clippy::indexing_slicing, reason = "...")]`.
 
 5. **PDF/A-2b Compliance (`src/pdf.rs`)**:
-   - Maintain PDF 1.7 + binary comment header, exact `/Length` framing, calibrated `CalGray` color space on 1-bit `/JBIG2Decode` `XObject`s (no embedded ICC `OutputIntent` needed), uncompressed XMP metadata (`pdfaid:part=2`, `pdfaid:conformance=B`), synchronized `/Info` and XMP properties, and deterministic 16-byte trailer `/ID`.
+   - Maintain PDF 1.7 + binary comment header, exact `/Length` framing, calibrated `CalGray` color space on 1-bit `/JBIG2Decode` `XObject`s (no embedded ICC `OutputIntent` needed), uncompressed XMP metadata (`pdfaid:part=2`, `pdfaid:conformance=B`), synchronized `/Info` and XMP properties (with `\r\n`/`\r` normalized to `\n` in both), and deterministic 16-byte trailer `/ID`. `build_pdf_from_streams*` validates non-empty, matching slice lengths via `PdfError`.
    - Embedded PDF JBIG2 streams (`encode_pdf_split`) must omit standalone file headers, End of Page, and End of File segments per ISO 32000-1 Section 7.4.7 (`globals_stream` uses `page_association = 0`, `page_streams` use `page_association = 1`).
 
 6. **Clean-Room Implementation**:

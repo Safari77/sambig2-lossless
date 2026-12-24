@@ -889,11 +889,12 @@ fn is_strictly_0_or_255(luma: &[u8]) -> bool {
     acc == 0 && rem.iter().all(|&px| px == 0 || px == 255)
 }
 
-/// Checks whether `luma` is already strictly bi-level (at most 2 distinct gray values)
-/// and converts it losslessly into a [`BitImage`] when so.
+/// Checks whether `luma` contains strictly `{0, 255}` values (including uniform all-`0` or
+/// all-`255`) and converts it losslessly into a [`BitImage`] when so.
 ///
-/// Returns `Ok(None)` if 3 or more distinct luminance values are present (indicating
-/// continuous-tone grayscale or anti-aliased input that requires binarization).
+/// Maps `0` to foreground (`1` = black) and `255` to background (`0` = white).
+/// Returns `Ok(None)` if any pixel value outside `{0, 255}` is present (indicating
+/// continuous-tone, low-contrast, or anti-aliased input that requires binarization).
 ///
 /// # Errors
 ///
@@ -914,88 +915,34 @@ pub fn try_convert_already_binary_luma(
         return Ok(Some(BitImage::try_new(width, height)?));
     }
 
-    // Fast path for standard {0x00, 0xFF} binary images (including uniform 0x00 / 0xFF).
-    if is_strictly_0_or_255(luma) {
-        let mut out = BitImage::try_new(width, height)?;
-        for (y, src_row) in luma.chunks_exact(w_usize).enumerate() {
-            if let Some(dst_row) = out.row_mut(y as u32) {
-                let (src_chunks, src_rem) = src_row.as_chunks::<8>();
-                for (dst_byte, chunk) in dst_row.iter_mut().zip(src_chunks.iter()) {
-                    let w = u64::from_le_bytes(*chunk);
-                    let bits = (!w) & 0x0101_0101_0101_0101u64;
-                    *dst_byte = (bits.wrapping_mul(0x8040_2010_0804_0201u64) >> 56) as u8;
-                }
-                if !src_rem.is_empty()
-                    && let Some(dst_byte) = dst_row.get_mut(src_chunks.len())
-                {
-                    let mut acc = 0u8;
-                    for (bit_idx, &px) in src_rem.iter().enumerate() {
-                        if px == 0 {
-                            acc |= 0x80u8 >> bit_idx;
-                        }
-                    }
-                    *dst_byte = acc;
-                }
-            }
-        }
-        return Ok(Some(out));
+    // Require strictly {0x00, 0xFF} binary input (including uniform 0x00 / 0xFF).
+    if !is_strictly_0_or_255(luma) {
+        return Ok(None);
     }
 
-    let mut first: Option<u8> = None;
-    let mut second: Option<u8> = None;
-    for &px in luma {
-        match (first, second) {
-            (None, _) => first = Some(px),
-            (Some(a), _) if px == a => {}
-            (Some(_), None) => second = Some(px),
-            (Some(_), Some(b)) if px == b => {}
-            _ => return Ok(None),
-        }
-    }
-
-    match (first, second) {
-        (None, _) => Ok(Some(BitImage::try_new(width, height)?)),
-        (Some(v), None) => {
-            if v < 128 {
-                Ok(Some(BitImage::new_filled(width, height)?))
-            } else {
-                Ok(Some(BitImage::try_new(width, height)?))
+    let mut out = BitImage::try_new(width, height)?;
+    for (y, src_row) in luma.chunks_exact(w_usize).enumerate() {
+        if let Some(dst_row) = out.row_mut(y as u32) {
+            let (src_chunks, src_rem) = src_row.as_chunks::<8>();
+            for (dst_byte, chunk) in dst_row.iter_mut().zip(src_chunks.iter()) {
+                let w = u64::from_le_bytes(*chunk);
+                let bits = (!w) & 0x0101_0101_0101_0101u64;
+                *dst_byte = (bits.wrapping_mul(0x8040_2010_0804_0201u64) >> 56) as u8;
             }
-        }
-        (Some(a), Some(b)) => {
-            let dark = a.min(b);
-            let mut out = BitImage::try_new(width, height)?;
-            for (y, src_row) in luma.chunks_exact(w_usize).enumerate() {
-                if let Some(dst_row) = out.row_mut(y as u32) {
-                    let (src_chunks, src_rem) = src_row.as_chunks::<8>();
-                    for (dst_byte, &[p0, p1, p2, p3, p4, p5, p6, p7]) in
-                        dst_row.iter_mut().zip(src_chunks.iter())
-                    {
-                        *dst_byte = (u8::from(p0 == dark) << 7)
-                            | (u8::from(p1 == dark) << 6)
-                            | (u8::from(p2 == dark) << 5)
-                            | (u8::from(p3 == dark) << 4)
-                            | (u8::from(p4 == dark) << 3)
-                            | (u8::from(p5 == dark) << 2)
-                            | (u8::from(p6 == dark) << 1)
-                            | u8::from(p7 == dark);
-                    }
-                    if !src_rem.is_empty()
-                        && let Some(dst_byte) = dst_row.get_mut(src_chunks.len())
-                    {
-                        let mut acc = 0u8;
-                        for (bit_idx, &px) in src_rem.iter().enumerate() {
-                            if px == dark {
-                                acc |= 0x80u8 >> bit_idx;
-                            }
-                        }
-                        *dst_byte = acc;
+            if !src_rem.is_empty()
+                && let Some(dst_byte) = dst_row.get_mut(src_chunks.len())
+            {
+                let mut acc = 0u8;
+                for (bit_idx, &px) in src_rem.iter().enumerate() {
+                    if px == 0 {
+                        acc |= 0x80u8 >> bit_idx;
                     }
                 }
+                *dst_byte = acc;
             }
-            Ok(Some(out))
         }
     }
+    Ok(Some(out))
 }
 
 /// Binarizes an 8-bit grayscale buffer with a fixed global threshold.
@@ -1120,6 +1067,17 @@ mod tests {
         }
 
         assert!(try_convert_already_binary_luma(&gray, w, h)?.is_none());
+
+        // Non-{0, 255} 2-value pairs and mid-gray uniform images must not bypass binarization.
+        let mut low_contrast = vec![220u8; 16 * 12];
+        if let Some(p) = low_contrast.get_mut(2 * 16 + 4) {
+            *p = 200;
+        }
+        assert!(try_convert_already_binary_luma(&low_contrast, 16, 12)?.is_none());
+        let solid_mid = vec![128u8; 16 * 12];
+        assert!(try_convert_already_binary_luma(&solid_mid, 16, 12)?.is_none());
+        assert!(try_convert_already_binary_luma(&[0u8; 16 * 12], 16, 12)?.is_some());
+        assert!(try_convert_already_binary_luma(&[255u8; 16 * 12], 16, 12)?.is_some());
 
         let binarized = wolf_jolion_binarize(&gray, w, h, &WolfJolionConfig::new(15, 0.5)?)?;
         // Both the stroke in the shadowed left half (bg=130, stroke=60) and the stroke in the

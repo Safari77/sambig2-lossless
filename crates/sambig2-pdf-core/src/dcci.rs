@@ -319,6 +319,11 @@ pub fn upscale_dcci_2x_with_params(
 /// (which must have length at least `(2 * width) * (2 * height)`),
 /// returning the upscaled `(dst_width, dst_height)` dimensions.
 ///
+/// Internally clamps `params.threshold` to `[1.0, 2300.0]` during Q10 fixed-point conversion
+/// (beyond the maximum representable gradient ratio). For very large `exponent` values whose
+/// power overflows `f32`, directional blending falls back to choosing the smoother direction
+/// (or averaging on a tie).
+///
 /// # Errors
 ///
 /// Returns [`DcciError`] if `params` are invalid, dimensions overflow, or `src`/`dst`

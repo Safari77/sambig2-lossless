@@ -29,7 +29,7 @@
   - Single- and multi-page sequential `.jb2` files with shared global symbol dictionaries (`page_association = 0`).
   - Split `/JBIG2Decode` + `/JBIG2Globals` streams per ISO 32000-1 Section 7.4.7.
   - Self-contained PDF/A-2b (PDF 1.7) documents using calibrated `CalGray` image `XObject`s (no embedded ICC `OutputIntent` required), uncompressed XMP metadata (`pdfaid:part=2`, `pdfaid:conformance=B`), synchronized `/Info` and XMP metadata fields, and deterministic 16-byte trailer `/ID` digests.
-- **Built-in Wolf-Jolion adaptive binarization**: Converts grayscale or color images (`PNG`, `JPEG`, `TIFF`, `BMP`, `GIF`, `PNM`/`PBM`/`PGM`/`PPM`, `WebP`) via $O(W \cdot H)$ summed-area tables while automatically preserving already 2-color inputs bit-identically.
+- **Built-in Wolf-Jolion adaptive binarization**: Converts grayscale or color images (`PNG`, `JPEG`, `TIFF`, `BMP`, `GIF`, `PNM`/`PBM`/`PGM`/`PPM`, `WebP`) via $O(W \cdot H)$ summed-area tables while automatically preserving strictly `{0, 255}` inputs (including uniform `0` or `255`) bit-identically.
 
 ## Installation & Building
 
@@ -89,7 +89,7 @@ sambig2-lossless scan.jpg -o scan.pdf --binarize wolf-jolion --wolf-jolion 25,0.
 sambig2-lossless scan.png -o scan.jb2 --binarize threshold --threshold 140 --mode generic
 ```
 
-Output format is inferred from the `--output` extension (`.jb2`, `.jbig2`, or `.pdf`) unless overridden with `-f`/`--format`. Output files are written atomically via temporary file + rename.
+Output format is inferred from the `--output` extension (`.jb2`, `.jbig2`, or `.pdf`) unless overridden with `-f`/`--format`. `.jb2` and `.pdf` outputs are written atomically via `create_new(true)` temporary file + `sync_all()` + rename; `.webp` outputs use `tempfile::NamedTempFile` + `flush()` + rename (without `sync_all()`).
 
 ### CLI Options
 
@@ -99,9 +99,9 @@ Output format is inferred from the `--output` extension (`.jb2`, `.jbig2`, or `.
 | `-o, --output <PATH>` | *(required)* | Output file path (`.jb2`, `.pdf`, or `.webp`). |
 | `-f, --format <FORMAT>` | Inferred | Output container format: `jb2`, `pdf`, or `webp` (single input image per `.webp`). |
 | `--webp-mode <MODE>` | `binarized` | Lossless WebP pixel content when `--format webp` is used: `binarized` (1-bit) or `grayscale` (8-bit pre-binarization). |
-| `--mode <MODE>` | `auto` | Encoding strategy: `auto`, `symbol-text`, or `generic`. |
-| `--residual <STRATEGY>` | `auto` | Residual closure strategy: `auto`, `generic`, or `refinement`. |
-| `--binarize <MODE>` | `auto` | Binarization mode: `auto` (bit-exact passthrough for 2-color inputs, Wolf-Jolion otherwise), `wolf-jolion`, or `threshold`. |
+| `--mode <MODE>` | `auto` | Encoding strategy: `auto`, `symbol-text`, or `generic` (matching core `EncodingMode::Auto`, Wasm `auto`, and extension defaults). |
+| `--residual <STRATEGY>` | `auto` | Residual closure strategy: `auto` (skips full-page Type 42 refinement when residual ink exceeds text ink on subset diffs or remaining payload budget is `< 18` bytes), `generic`, or `refinement`. |
+| `--binarize <MODE>` | `auto` | Binarization mode: `auto` (bit-exact passthrough for strictly `{0, 255}` inputs including uniform `0`/`255`, Wolf-Jolion otherwise), `wolf-jolion`, or `threshold`. |
 | `--grayscale <MODE>` | `bt709` | Color-to-grayscale strategy applied prior to upscaling and binarization: `auto` (smart mode detection logged via `-v`), `bt709`, `bt601`, `min-channel`, `max-channel`, `red-channel`, `green-channel`, `blue-channel`, or `auto-pca`. |
 | `--alpha-matte <0..=255>` | `255` | Background matte gray level used when compositing translucent RGBA inputs. |
 | `--invert` | `false` | Invert grayscale luminance (`255 - y`) for light-on-dark images before upscaling/binarization. |
@@ -225,6 +225,23 @@ Input Image(s)
 | `src/dcci.rs` | Dependency-free 2x Directional Cubic Convolution Interpolation (DCCI) grayscale upscaler for native and WebAssembly pipelines. |
 | `src/wolf_jolion.rs` | $O(W \cdot H)$ integral-image Wolf-Jolion adaptive binarization, fixed thresholding, and exact-binary detection. |
 | `src/main.rs` | `sambig2-lossless` CLI front end (`cli` feature). |
+
+## Browser Extension Permissions, Storage & Defaults
+
+The MV3 browser extension (`extension/`) encodes entirely locally in WebAssembly with zero external telemetry:
+
+- **Permissions (`extension/wxt.config.ts`)**:
+  - `host_permissions: ['<all_urls>']` — required so context-menu actions and the page picker can fetch arbitrary cross-origin image URLs (beyond the active tab's origin) and inject `/picker.js`.
+  - `permissions`: `contextMenus`, `downloads`, `storage`, `scripting`, `activeTab`, plus Chrome-only `sidePanel` and `offscreen`.
+- **Credentialed image fetches (`extension/lib/fetch-image.ts`)**: `fetchImageBlob` uses `credentials: 'include'` so authenticated/private images behind login cookies can be fetched directly.
+- **Storage & cleanup (`extension/lib/db.ts`, `extension/entrypoints/background.ts`)**:
+  - `browser.storage.session` tracks the last web tab ID for launching the page picker.
+  - IndexedDB (`sambig2-pdf-db`) stores queued image `Blob`s (`queue`) and in-flight export jobs (`transient_jobs`).
+  - Transient jobs are deleted when an export completes, cleared unconditionally on `runtime.onInstalled` and `runtime.onStartup`, and pruned after 1 hour (`TRANSIENT_JOB_MAX_AGE_MS`) whenever the MV3 background wakes.
+- **Defaults & settings clamping (`extension/lib/types.ts`, `extension/lib/settings.ts`)**:
+  - Defaults to `mode: 'auto'`, matching core (`EncodingMode::Auto`), CLI (`--mode auto`), and Wasm (`EncodingModeOption::Auto`).
+  - `sanitizeSettings` clamps and rounds persisted/imported values: `wolfWindowSize` `[3, 1001]`, `wolfK` `[-2, 2]`, `dcciThreshold` `[1.0, 5.0]` (2 decimals), `dcciExponent` `[0, 16]`, `dcciZoomRatio` `2`, `despeckleArea` `[2, 1000]`, and `dpi` `[36, 2400]`.
+- **Page picker `blob:` URLs (`extension/entrypoints/picker.ts`)**: Fetches `blob:` URLs directly in page context and reports an error if the fetch fails (no lossy canvas re-encode fallback).
 
 ## Testing, Verification & Benchmarks
 
